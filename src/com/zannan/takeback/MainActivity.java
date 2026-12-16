@@ -24,6 +24,7 @@ import android.graphics.Canvas;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.location.Location;
@@ -222,7 +223,7 @@ public class MainActivity extends Activity {
     private TextView weatherView;
     private TextView calendarView;
     private TextView setDefaultView;
-    private TextView deleteZoneView;
+    private View deleteZoneView;
     private FrameLayout tasksOverlay;
     private FrameLayout tasksContent;
     private LinearLayout homeAppsBox;
@@ -231,6 +232,12 @@ public class MainActivity extends Activity {
     private AlphabetIndexView alphabetView;
     private EditText searchView;
     private TextView charBubble;
+    // Alphabet scrub state (reference: isScrolling + visibleSection
+    // shared values dim non-section app rows to 0.1 while scrubbing).
+    private boolean scrubbing = false;
+    private String scrubSection = null;
+    private float scrubDim = 0f; // 0 = no dim, 1 = full dim
+    private ValueAnimator scrubDimAnimator;
 
     private FrameLayout settingsOverlay;
     private FrameLayout settingsContent;
@@ -245,6 +252,12 @@ public class MainActivity extends Activity {
 
     private FrameLayout menuOverlay;
     private boolean menuOpen = false;
+
+    // True between onResume and onPause. Delayed gesture actions
+    // (long-press -> Settings) must never fire while another app
+    // is in front, or the overlay would be waiting on return.
+    private boolean resumed = false;
+    private Runnable activeLongPress;
 
     // ------------------------------------------------------------ receivers
 
@@ -306,6 +319,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
         applySystemBars();
         updateClock();
         mainHandler.removeCallbacks(clockTick);
@@ -329,7 +343,17 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        resumed = false;
         mainHandler.removeCallbacks(clockTick);
+        // A long-press started just before switching away must not
+        // open Settings while another app is in front.
+        if (activeLongPress != null) {
+            mainHandler.removeCallbacks(activeLongPress);
+            activeLongPress = null;
+        }
+        // Never leave the alphabet scrub half-on (dimmed rows /
+        // black bubble) waiting when returning from another app.
+        forceEndScrub();
     }
 
     @Override
@@ -343,16 +367,28 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Home press: reference onNewIntent emits onHomePress; JS only
-     * returns the pager to page 0 when the current route is the home
-     * screen. Settings/Tasks routes and search text are left as-is.
+     * Home press: reference onNewIntent emits onHomePress and two
+     * JS handlers run. App level: if the current route is not
+     * 'Home' and navigation can go back, goBack() — so pressing
+     * Home (or returning via the Home gesture) while Settings or
+     * Tasks is open closes that route, one level, instead of
+     * leaving it waiting on return. Home-screen level: if the
+     * route is the home screen and the pager is on page 1,
+     * setPage(0). Search text is left as-is.
      */
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        if (!settingsOpen && !tasksOpen && !privateOpen && !menuOpen
-                && pager != null && pager.page == 1) {
+        if (settingsOpen) {
+            if (menuOpen) closeMenu();
+            settingsBack();
+        } else if (tasksOpen) {
+            closeTasks();
+        } else if (privateOpen) {
+            if (menuOpen) closeMenu();
+            closePrivateSpace();
+        } else if (pager != null && pager.page == 1) {
             pager.goToPage(0, true);
         }
     }
@@ -617,6 +653,9 @@ public class MainActivity extends Activity {
     // ============================================================ build UI
 
     private void buildUI() {
+        // A rebuild must not inherit a live scrub (dimmed rows /
+        // bubble) from the discarded views.
+        forceEndScrub();
         root = new FrameLayout(this);
         root.setBackgroundColor(bgColor());
 
@@ -927,13 +966,12 @@ public class MainActivity extends Activity {
 
         // Drag-to-delete target, shown only while dragging a
         // favourite (reference delete icon size 30, padding 20).
-        deleteZoneView = makeText("\uD83D\uDDD1", 30f, fgColor());
-        deleteZoneView.setPadding(dp(20), dp(20), dp(20), dp(20));
+        deleteZoneView = new IconView(this, IconView.DELETE,
+                fgColor(), dp(30), false);
         deleteZoneView.setContentDescription("Remove from favourites");
         deleteZoneView.setVisibility(View.GONE);
         FrameLayout.LayoutParams deleteParams = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
+                dp(70), dp(80));
         deleteParams.gravity = Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM;
         deleteParams.bottomMargin = navBarHeightPx() + dp(10);
         page.addView(deleteZoneView, deleteParams);
@@ -982,6 +1020,7 @@ public class MainActivity extends Activity {
                     if (tracker != null) tracker.recycle();
                     tracker = VelocityTracker.obtain();
                     tracker.addMovement(event);
+                    activeLongPress = longPress;
                     mainHandler.postDelayed(longPress, 700L);
                 } else if (action == MotionEvent.ACTION_MOVE) {
                     if (tracker != null) tracker.addMovement(event);
@@ -1041,6 +1080,7 @@ public class MainActivity extends Activity {
     }
 
     private void openSettingsFromGesture() {
+        if (!resumed) return;
         if (root != null) {
             root.performHapticFeedback(
                     android.view.HapticFeedbackConstants.CLOCK_TICK);
@@ -1098,6 +1138,12 @@ public class MainActivity extends Activity {
     private FrameLayout buildListPage() {
         FrameLayout page = new FrameLayout(this);
         page.setBackgroundColor(bgColor());
+        // Alphabet letters shift up to ~102dp left of their 10%-wide
+        // strip while scrubbing; with the default clipChildren=true
+        // the page clipped them at the strip edge, so the shifted
+        // letters vanished into the black background.
+        page.setClipChildren(false);
+        page.setClipToPadding(false);
 
         appListView = new ListView(this);
         appListView.setDivider(null);
@@ -1221,7 +1267,14 @@ public class MainActivity extends Activity {
             row.setTextColor(fgColor());
             row.setTypeface(typeface());
             row.setIncludeFontPadding(true);
-            row.setAlpha(1f);
+            String rowLabel = position < visibleApps.size()
+                    ? visibleApps.get(position).label : "Private Space";
+            // A press-fade animator left over from a tap must not
+            // override the scrub dimming alpha on a recycled row.
+            row.animate().cancel();
+            row.setAlpha(scrubDim > 0f && scrubSection != null
+                    && !scrubSection.equals(firstLetter(rowLabel))
+                    ? 1f - 0.9f * scrubDim : 1f);
             if (position < visibleApps.size()) {
                 final AppEntry entry = visibleApps.get(position);
                 row.setText(entry.label);
@@ -1257,36 +1310,151 @@ public class MainActivity extends Activity {
     }
 
     /** Alphabet index down the right edge; touch/drag jumps the list. */
+
+    /**
+     * Vector-drawn Material-style icons (arrow-back / delete),
+     * matching the reference icon set (MaterialIcons, size 30,
+     * theme text colour) without bundling an icon font. Paths are
+     * drawn on a 24-unit grid, filled with the theme foreground.
+     */
+    private class IconView extends View {
+        static final int ARROW_BACK = 0;
+        static final int DELETE = 1;
+        private final int kind;
+        private final int color;
+        private final float iconPx;
+        private final boolean alignLeft;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        IconView(Context context, int kind, int color, float iconPx,
+                 boolean alignLeft) {
+            super(context);
+            this.kind = kind;
+            this.color = color;
+            this.iconPx = iconPx;
+            this.alignLeft = alignLeft;
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(color);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float x = alignLeft ? 0f : (getWidth() - iconPx) / 2f;
+            float y = (getHeight() - iconPx) / 2f;
+            canvas.save();
+            canvas.translate(x, y);
+            canvas.scale(iconPx / 24f, iconPx / 24f);
+            Path path = new Path();
+            if (kind == ARROW_BACK) {
+                path.moveTo(20f, 11f);
+                path.lineTo(7.83f, 11f);
+                path.lineTo(13.42f, 5.41f);
+                path.lineTo(12f, 4f);
+                path.lineTo(4f, 12f);
+                path.lineTo(12f, 20f);
+                path.lineTo(13.42f, 18.59f);
+                path.lineTo(7.83f, 13f);
+                path.lineTo(20f, 13f);
+                path.close();
+            } else {
+                // Bin body with rounded bottom corners.
+                path.moveTo(6f, 7f);
+                path.lineTo(18f, 7f);
+                path.lineTo(18f, 19f);
+                path.quadTo(18f, 21f, 16f, 21f);
+                path.lineTo(8f, 21f);
+                path.quadTo(6f, 21f, 6f, 19f);
+                path.close();
+                // Lid with handle.
+                path.moveTo(19f, 4f);
+                path.lineTo(15.5f, 4f);
+                path.lineTo(14.5f, 3f);
+                path.lineTo(9.5f, 3f);
+                path.lineTo(8.5f, 4f);
+                path.lineTo(5f, 4f);
+                path.lineTo(5f, 6f);
+                path.lineTo(19f, 6f);
+                path.close();
+            }
+            canvas.drawPath(path, paint);
+            canvas.restore();
+        }
+    }
+
+    /** Back arrow: 30dp Material arrow-back, 44dp touch target. */
+    private IconView makeBackIcon() {
+        IconView back = new IconView(this, IconView.ARROW_BACK,
+                fgColor(), dp(30), true);
+        back.setContentDescription("Back");
+        attachPressFade(back);
+        return back;
+    }
+
     private class AlphabetIndexView extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private List<String> letters = new ArrayList<String>();
-        private String lastLetter = "";
+        // Start index in visibleApps for each letter segment.
+        // Segments follow section changes in the sorted list (the
+        // reference convertData does the same), so '#' can appear
+        // twice: digit/symbol apps before A and symbol/accented
+        // apps after Z. Each segment jumps to its own first app.
+        private List<Integer> segmentStarts = new ArrayList<Integer>();
+        private int lastIndex = -2;
+        private float lastTouchY = 0f;
+        private float currentPos = 0f;
+        private float downX = 0f;
+        private float downY = 0f;
+        private float transX = 0f;
+        private float transY = 0f;
+        private boolean panActive = false;
+        private int activePointerId = -1;
+        private final int touchSlop;
 
         AlphabetIndexView(Context context) {
             super(context);
             setContentDescription("Alphabet index");
+            touchSlop = ViewConfiguration.get(context)
+                    .getScaledTouchSlop();
         }
 
-        void setLetters(List<String> newLetters) {
+        void setLetters(List<String> newLetters,
+                        List<Integer> newSegmentStarts) {
             letters = newLetters;
+            segmentStarts = newSegmentStarts;
+            // If the app list changed under a live scrub (package
+            // change, search filter), the same band index may now
+            // be a different letter: re-evaluate at the finger's
+            // current Y so bubble, jump and dimming stay in sync.
+            if (scrubSection != null && !letters.contains(scrubSection)) {
+                scrubSection = null;
+            }
+            if (activePointerId != -1) {
+                lastIndex = -2;
+                handleScrub(lastTouchY);
+            }
             invalidate();
         }
 
         private float letterHeight() { return dp(16.333f); }
-        private float currentIndex = -1f;
 
         private float bandTop() {
             // Reference: character container absolute, bottom 150
-            // inside the safe-area height (above the nav inset).
+            // inside the safe-area height (above the nav inset),
+            // no top clamp.
             float band = letters.size() * letterHeight();
-            float top = getHeight() - navBarHeightPx() - dp(150) - band;
-            return Math.max(dp(90), top);
+            return getHeight() - navBarHeightPx() - dp(150) - band;
         }
 
+        // Reference getTranslateXBasedOnIndex: finger translationX
+        // minus gaussian(|currentPos - i| / 5) * 60dp, but only
+        // once the pan gesture is ACTIVE; before activation (and
+        // after release) letters sit at rest.
         private float shiftFor(int i) {
-            if (currentIndex < 0f) return 0f;
-            float dist = Math.abs(i - currentIndex) / 5f;
-            return (float) (dp(60) * 1.7 * Math.exp(-(dist * dist) / 2.0));
+            if (!panActive) return 0f;
+            float dist = Math.abs(currentPos - i) / 5f;
+            double gauss = 1.7 * Math.exp(-(dist * dist) / 2.0);
+            return (float) (transX - gauss * dp(60));
         }
 
         @Override
@@ -1304,51 +1472,188 @@ public class MainActivity extends Activity {
             for (int i = 0; i < letters.size(); i++) {
                 float y = top + i * lh + lh * 0.76f;
                 canvas.drawText(letters.get(i),
-                        getWidth() / 2f - shiftFor(i), y, paint);
+                        getWidth() / 2f + shiftFor(i), y, paint);
             }
         }
 
         @Override
         public boolean onTouchEvent(MotionEvent event) {
             int action = event.getActionMasked();
-            if (action == MotionEvent.ACTION_DOWN
-                    || action == MotionEvent.ACTION_MOVE) {
-                if (letters.isEmpty()) return true;
-                float top = bandTop();
-                int idx = (int) ((event.getY() - top) / letterHeight());
-                if (idx < 0) idx = 0;
-                if (idx >= letters.size()) idx = letters.size() - 1;
-                String letter = letters.get(idx);
-                currentIndex = (event.getY() - top) / letterHeight();
-                invalidate();
-                showCharBubble(letter, event.getY(), shiftFor(idx));
-                if (!letter.equals(lastLetter) || action == MotionEvent.ACTION_DOWN) {
-                    lastLetter = letter;
-                    jumpToLetter(letter);
-                    performHapticFeedback(
-                            android.view.HapticFeedbackConstants.KEYBOARD_TAP);
+            if (action == MotionEvent.ACTION_DOWN) {
+                if (letters.isEmpty()) return false;
+                activePointerId = event.getPointerId(0);
+                downX = event.getX();
+                downY = event.getY();
+                lastTouchY = event.getY();
+                transX = 0f;
+                transY = 0f;
+                panActive = false;
+                if (getParent() != null) {
+                    getParent().requestDisallowInterceptTouchEvent(true);
                 }
+                setScrubbing(true);
+                handleScrub(event.getY());
+                return true;
+            }
+            if (action == MotionEvent.ACTION_MOVE) {
+                int pi = event.findPointerIndex(activePointerId);
+                if (pi < 0) return true;
+                transX = event.getX(pi) - downX;
+                transY = event.getY(pi) - downY;
+                lastTouchY = event.getY(pi);
+                if (!panActive && Math.hypot(transX, transY)
+                        > touchSlop) {
+                    panActive = true;
+                }
+                handleScrub(event.getY(pi));
                 return true;
             }
             if (action == MotionEvent.ACTION_UP
-                    || action == MotionEvent.ACTION_CANCEL) {
-                lastLetter = "";
-                currentIndex = -1f;
-                invalidate();
-                hideCharBubble();
+                    || action == MotionEvent.ACTION_CANCEL
+                    || (action == MotionEvent.ACTION_POINTER_UP
+                    && event.getPointerId(event.getActionIndex())
+                    == activePointerId)) {
+                endScrub();
                 return true;
             }
             return super.onTouchEvent(event);
         }
+
+        private void handleScrub(float y) {
+            if (letters.isEmpty()) return;
+            float top = bandTop();
+            currentPos = (y - top) / letterHeight();
+            int idx = (int) Math.floor(currentPos);
+            invalidate();
+            // Reference: index outside the letter list does nothing
+            // (no clamp, no jump, no haptic, bubble letter and
+            // visible section unchanged) — only the shift/bubble
+            // position keep following the finger.
+            if (idx >= 0 && idx < letters.size() && idx != lastIndex) {
+                lastIndex = idx;
+                String letter = letters.get(idx);
+                scrubSection = letter;
+                // Rebind rows with the new dimming section first,
+                // then jump, so the layout pass that lands the
+                // list already has correct bright/dim rows.
+                if (appAdapter != null) {
+                    appAdapter.notifyDataSetChanged();
+                }
+                jumpToIndex(segmentStarts.get(idx).intValue());
+                tickHaptic();
+            }
+            String bubbleLetter = scrubSection != null
+                    ? scrubSection : "#";
+            float bubbleShift = panActive
+                    ? (float) (1.7 * Math.exp(-Math.pow(
+                            Math.abs(currentPos - Math.max(0,
+                                    Math.min(letters.size() - 1,
+                                            idx))) / 5f, 2) / 2.0)
+                            * dp(60))
+                    : 0f;
+            showCharBubble(bubbleLetter, y, bubbleShift, transX,
+                    transY);
+        }
+
+        private void endScrub() {
+            resetScrub();
+            hideCharBubble();
+            setScrubbing(false);
+        }
+
+        /** Clear touch/shift state without touching dimming. */
+        void resetScrub() {
+            lastIndex = -2;
+            currentPos = 0f;
+            transX = 0f;
+            transY = 0f;
+            panActive = false;
+            activePointerId = -1;
+            invalidate();
+        }
     }
 
-    private void showCharBubble(String letter, float touchY, float shiftPx) {
+    private void setScrubbing(boolean on) {
+        scrubbing = on;
+        if (scrubDimAnimator != null) scrubDimAnimator.cancel();
+        if (on) {
+            // Reference: non-section rows dim to 0.1 immediately.
+            scrubDim = 1f;
+            if (appAdapter != null) appAdapter.notifyDataSetChanged();
+        } else {
+            // Reference: opacity returns withTiming 300ms.
+            scrubDimAnimator = ValueAnimator.ofFloat(scrubDim, 0f);
+            scrubDimAnimator.setDuration(300L);
+            scrubDimAnimator.addUpdateListener(
+                    new ValueAnimator.AnimatorUpdateListener() {
+                        @Override
+                        public void onAnimationUpdate(
+                                ValueAnimator animation) {
+                            scrubDim = ((Float) animation
+                                    .getAnimatedValue()).floatValue();
+                            if (appAdapter != null) {
+                                appAdapter.notifyDataSetChanged();
+                            }
+                        }
+                    });
+            scrubDimAnimator.start();
+        }
+    }
+
+    /** Instantly clear scrub state (no fade) for pause/rebuild. */
+    private void forceEndScrub() {
+        if (scrubDimAnimator != null) {
+            scrubDimAnimator.cancel();
+            scrubDimAnimator = null;
+        }
+        scrubbing = false;
+        scrubDim = 0f;
+        scrubSection = null;
+        hideCharBubble();
+        if (alphabetView != null) alphabetView.resetScrub();
+        if (appAdapter != null) appAdapter.notifyDataSetChanged();
+    }
+
+    /** Reference haptic: effectTick, ignoring system settings. */
+    private void tickHaptic() {
+        try {
+            android.os.Vibrator vibrator = (android.os.Vibrator)
+                    getSystemService(Context.VIBRATOR_SERVICE);
+            if (vibrator != null && vibrator.hasVibrator()
+                    && android.os.Build.VERSION.SDK_INT >= 29) {
+                vibrator.vibrate(android.os.VibrationEffect
+                        .createPredefined(
+                                android.os.VibrationEffect
+                                        .EFFECT_TICK));
+                return;
+            }
+        } catch (Exception ignored) { }
+        if (root != null) {
+            root.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.CLOCK_TICK);
+        }
+    }
+
+    private void showCharBubble(String letter, float touchY,
+                                float shiftPx, float transXPx,
+                                float transYPx) {
         if (charBubble == null) return;
         charBubble.setText(letter);
+        // Reference bubble opacity interpolates translationY
+        // [-51,-50,0,50,51] -> [100,100,0,100,100]: invisible on a
+        // stationary touch, fully visible after ~0.5dp of movement.
+        float tyDp = transYPx / getResources()
+                .getDisplayMetrics().density;
+        charBubble.setAlpha(Math.min(1f, Math.abs(tyDp) / 0.5f));
         FrameLayout.LayoutParams params =
                 (FrameLayout.LayoutParams) charBubble.getLayoutParams();
         params.topMargin = Math.round(touchY - dp(30));
-        params.rightMargin = dp(21) + Math.round(shiftPx);
+        // Bubble is a 60dp circle centred in the right-10% strip,
+        // translated by (finger translationX - gaussian shift - 60).
+        float stripWidth = getResources().getDisplayMetrics()
+                .widthPixels * 0.10f;
+        params.rightMargin = Math.round(stripWidth
+                + (dp(60) - stripWidth) / 2f - transXPx + shiftPx);
         charBubble.setLayoutParams(params);
         charBubble.setVisibility(View.VISIBLE);
     }
@@ -1409,14 +1714,31 @@ public class MainActivity extends Activity {
         refreshAlphabet();
     }
 
-    private void jumpToLetter(String letter) {
-        for (int i = 0; i < visibleApps.size(); i++) {
-            if (firstLetter(visibleApps.get(i).label).equals(letter)) {
-                appListView.setSelectionFromTop(i,
-                        Math.round(appListView.getHeight() * 0.3f));
-                return;
+    private void jumpToIndex(int index) {
+        // Reference scroll wrapper dismisses the keyboard first;
+        // search text is kept.
+        try {
+            InputMethodManager imm = (InputMethodManager)
+                    getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null && getCurrentFocus() != null) {
+                imm.hideSoftInputFromWindow(
+                        getCurrentFocus().getWindowToken(), 0);
             }
-        }
+        } catch (Exception ignored) { }
+        if (appListView == null || index < 0
+                || index >= visibleApps.size()) return;
+        // Reference: scrollToIndex viewPosition 0.3 — the first
+        // app of the letter lands with its top at 30% of the
+        // viewport. ListView.setSelectionFromTop adds the list's
+        // top padding to the offset (mSpecificTop = listPadding
+        // + y), so subtract it back out; otherwise the letter's
+        // first app landed at 30% + 89dp and the previous
+        // letter's apps sat at the 30% line. setSelectionFromTop
+        // also aborts any list fling, so fast scrubs land on the
+        // last letter touched.
+        int offset = Math.round(appListView.getHeight() * 0.3f)
+                - appListView.getPaddingTop();
+        appListView.setSelectionFromTop(index, offset);
     }
 
     private String firstLetter(String label) {
@@ -1427,20 +1749,25 @@ public class MainActivity extends Activity {
 
     private void refreshAlphabet() {
         if (alphabetView == null) return;
+        // Reference char list (convertData) follows the sorted
+        // visible apps in order, pushing a letter whenever the
+        // section changes — filtered by search/hidden state.
+        // '#' therefore appears once per # segment (digits before
+        // A, symbols/accented after Z), and each segment records
+        // its first app index so scrubbing to it shows that
+        // segment's apps, not index 0.
         List<String> letters = new ArrayList<String>();
-        for (AppEntry e : visibleApps) {
-            String l = firstLetter(e.label);
-            if (!letters.contains(l)) letters.add(l);
-        }
-        Collections.sort(letters, new Comparator<String>() {
-            @Override
-            public int compare(String a, String b) {
-                if ("#".equals(a)) return 1;
-                if ("#".equals(b)) return -1;
-                return a.compareTo(b);
+        List<Integer> segmentStarts = new ArrayList<Integer>();
+        String previous = null;
+        for (int i = 0; i < visibleApps.size(); i++) {
+            String l = firstLetter(visibleApps.get(i).label);
+            if (!l.equals(previous)) {
+                letters.add(l);
+                segmentStarts.add(Integer.valueOf(i));
+                previous = l;
             }
-        });
-        alphabetView.setLetters(letters);
+        }
+        alphabetView.setLetters(letters, segmentStarts);
     }
 
     // ============================================================ pager
@@ -2366,16 +2693,13 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         titleParams.setMargins(dp(10), dp(10), dp(10), dp(10));
         header.addView(title, titleParams);
-        TextView back = makeText("\u2190", 30f, fgColor());
-        back.setContentDescription("Back");
-        attachPressFade(back);
+        IconView back = makeBackIcon();
         back.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) { closeTasks(); }
         });
         FrameLayout.LayoutParams backParams = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
+                dp(44), dp(44));
         backParams.gravity = Gravity.LEFT | Gravity.CENTER_VERTICAL;
         backParams.leftMargin = dp(10);
         header.addView(back, backParams);
@@ -2969,13 +3293,10 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         titleParams.setMargins(dp(10), dp(10), dp(10), dp(10));
         header.addView(titleView, titleParams);
-        TextView back = makeText("\u2190", 30f, fgColor());
-        back.setContentDescription("Back");
-        attachPressFade(back);
+        IconView back = makeBackIcon();
         back.setOnClickListener(backAction);
         FrameLayout.LayoutParams backParams = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
+                dp(44), dp(44));
         backParams.gravity = Gravity.LEFT | Gravity.CENTER_VERTICAL;
         backParams.leftMargin = dp(10);
         header.addView(back, backParams);

@@ -53,4 +53,4 @@ Min SDK 26, target SDK 34.
 
 ## Version
 
-v1.4.2
+v1.4.7
