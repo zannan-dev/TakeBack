@@ -1,0 +1,4024 @@
+package com.zannan.takeback;
+
+import android.animation.ValueAnimator;
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.role.RoleManager;
+import android.app.usage.UsageStats;
+import android.app.usage.UsageStatsManager;
+import android.content.DialogInterface;
+import android.content.BroadcastReceiver;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.LauncherActivityInfo;
+import android.content.pm.LauncherApps;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.content.res.ColorStateList;
+import android.graphics.Canvas;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Rect;
+import android.graphics.Typeface;
+import android.location.Location;
+import android.location.LocationManager;
+import android.net.Uri;
+import android.os.BatteryManager;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.Process;
+import android.os.UserHandle;
+import android.os.UserManager;
+import android.provider.AlarmClock;
+import android.provider.CalendarContract;
+import android.provider.Settings;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.VelocityTracker;
+import android.view.View;
+import android.view.ViewConfiguration;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.BaseAdapter;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ListView;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.CheckBox;
+import android.widget.Toast;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.lang.reflect.Method;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.Calendar;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/**
+ * TakeBack — a minimalist text-only Android launcher.
+ *
+ * Two pages side by side: HOME (clock, date, battery, a few home
+ * apps as plain text) and the A-Z APP LIST. Swiping left/right
+ * slides continuously between them, finger-following, with
+ * snap-to-page on release. Long-press empty home opens Settings.
+ * Pure black (or white theme), white/black text, no icons, no
+ * dock, no search bar, no wallpaper. Native Java, no WebView.
+ */
+public class MainActivity extends Activity {
+
+    private static final String PREFS = "takeback";
+    private static final String KEY_THEME = "theme";
+    private static final String KEY_FONT = "font";
+    private static final String KEY_FONT_SIZE = "fontSize"; // small|medium|large
+    private static final String KEY_SHOW_BATTERY = "showBattery";
+    private static final String KEY_SHOW_CLOCK = "showClock";
+    private static final String KEY_SHOW_DATE = "showDate";
+    private static final String KEY_SHOW_STATUS_BAR = "showStatusBar";
+    private static final String KEY_SHOW_SEARCH = "showSearchBar";
+    private static final String KEY_SHOW_ALPHABET = "showAlphabet";
+    private static final String KEY_SHOW_SETTINGS_BUTTON = "showSettingsButton";
+    private static final String KEY_SHOW_DAY_PROGRESS = "showDayProgress";
+    private static final String KEY_SHOW_YEAR_PROGRESS = "showYearProgress";
+    private static final String KEY_YIP_DISMISSED = "yipDismissedPercent";
+    private static final String KEY_SHOW_CALENDAR = "showCalendar";
+    private static final String KEY_SHOW_WEATHER = "showWeather";
+    private static final String KEY_WEATHER_CELSIUS = "weatherCelsius";
+    private static final String KEY_SHOW_SCREEN_TIME = "showScreenTime";
+    private static final String KEY_TIME_24H = "time24h";
+    private static final String KEY_DOUBLE_TAP_LOCK = "doubleTapLock";
+    private static final String KEY_NOTIF_GESTURE = "notifGesture";
+    private static final String KEY_TASKS = "internalTasks"; // JSON array
+    private static final int REQ_CALENDAR = 42;
+    private static final int REQ_LOCATION = 43;
+    private static final String KEY_HIDDEN_APPS = "hiddenApps";
+    private static final String KEY_RENAMES = "renames"; // JSON pkg->name
+
+    // Theme palette (bg / text / secondary text), measured from the
+    // reference design Zannan is replicating.
+    // Columns: id, label, background, text, secondary, light-bars,
+    // card/button background (long-press modal card).
+    private static final String[][] THEMES = {
+            {"black", "Black", "#000000", "#FFFFFF", "#BDBDBD", "0", "#121212"},
+            {"dim", "Dim", "#151E29", "#FFFFFF", "#FFFFFF", "0", "#151E29"},
+            {"twitterdim", "Twitter Dim", "#16202A", "#FFFFFF", "#FFFFFF", "0", "#16202A"},
+            {"midnight", "Midnight Blue", "#191970", "#FFFFFF", "#FFFFFF", "0", "#191970"},
+            {"indigo", "Dark Indigo", "#171D4B", "#FFFFFF", "#FFFFFF", "0", "#171D4B"},
+            {"carbon", "Carbon", "#333333", "#FFFFFF", "#FFFFFF", "0", "#333333"},
+            {"white", "White", "#FFFFFF", "#000000", "#B3000000", "1", "#DDDDDD"},
+            {"palesilver", "Pale Silver", "#D7CEC9", "#000000", "#000000", "1", "#D7CEC9"},
+            {"middleblue", "Middle Blue", "#90E0EF", "#000000", "#000000", "1", "#90E0EF"},
+            {"parchment", "Parchment", "#F3ECD8", "#000000", "#000000", "1", "#F3ECD8"},
+            {"blueradiance", "Blue Radiance", "#57CAD5", "#FFFFFF", "#FFFFFF", "0", "#57CAD5"},
+    };
+    private static final String KEY_HOME_APPS = "homeApps"; // comma separated ids
+    private static final String ID_CALLS = "calls";
+    private static final String ID_TASKS = "tasks";
+    private static final String PKG_TASKS = "com.google.android.apps.tasks";
+    private static final int REQ_HOME_ROLE = 41;
+
+    // ------------------------------------------------------------ model
+
+    private static class AppEntry {
+        String label;
+        String originalLabel;
+        String packageName;
+        ComponentName component;
+        boolean systemApp;
+        UserHandle user; // private profile only, else null
+    }
+
+    private SharedPreferences prefs;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final List<AppEntry> allApps = new ArrayList<AppEntry>();
+    private final List<AppEntry> visibleApps = new ArrayList<AppEntry>();
+    private String searchQuery = "";
+    private String appsSignature = "";
+
+    // Appearance (loaded from prefs, applied on rebuild)
+    private String themeChoice = "black";
+    private String fontChoice = "roboto";
+    private String fontSizeChoice = "small";
+    private boolean showBattery = true;
+    private boolean showClock = true;
+    private boolean showDate = true;
+    private boolean showStatusBar = false;
+    private boolean showSearchBar = false;
+    private boolean showAlphabet = true;
+    private boolean showSettingsButton = false;
+    // Reference defaults for these widgets are ON, but Zannan's
+    // home screenshot shows only clock/date/battery, so TakeBack
+    // defaults them OFF to keep his out-of-box look; each is a
+    // working toggle in Launcher Preferences.
+    private boolean showDayProgress = false;
+    private boolean showYearProgress = false;
+    private boolean showCalendarWidget = false;
+    private boolean showWeather = false;
+    private boolean weatherCelsius = true;
+    private boolean showScreenTime = false;
+    private boolean time24h = false;
+    private boolean doubleTapLock = true;
+    private boolean notifGesture = true;
+    private boolean tasksOpen = false;
+    private boolean screenTimeNeedsAccess = false;
+    private String weatherText = "";
+    private long weatherFetchedAt = 0L;
+    private final java.util.Map<String, Long> screenTimeByPkg =
+            new HashMap<String, Long>();
+    private String expandedSection = "";
+    private int insetTopPx = -1;
+    private int insetBottomPx = -1;
+    // Visibility-aware safe-area insets, exactly as the reference's
+    // react-native-safe-area-context reports them:
+    // getInsets(statusBars | displayCutout | navigationBars).
+    // Its home root pads itself by these once. -1 = not yet known.
+    private int safeInsetTopPx = -1;
+    private int safeInsetBottomPx = -1;
+    private int safeInsetLeftPx = -1;
+    private int safeInsetRightPx = -1;
+
+    // ------------------------------------------------------------ views
+
+    private FrameLayout root;
+    private PagerLayout pager;
+    private FrameLayout homePage;
+    private FrameLayout listPage;
+    private TextView timeView;
+    private TextView dateView;
+    private TextView batteryView;
+    private TextView dayProgressView;
+    private TextView yearProgressView;
+    private LinearLayout yearProgressRow;
+    private TextView screenTimeView;
+    private TextView weatherView;
+    private TextView calendarView;
+    private TextView setDefaultView;
+    private TextView deleteZoneView;
+    private FrameLayout tasksOverlay;
+    private FrameLayout tasksContent;
+    private LinearLayout homeAppsBox;
+    private ListView appListView;
+    private AppListAdapter appAdapter;
+    private AlphabetIndexView alphabetView;
+    private EditText searchView;
+    private TextView charBubble;
+
+    private FrameLayout settingsOverlay;
+    private FrameLayout settingsContent;
+    private final List<String> settingsStack = new ArrayList<String>();
+    private boolean settingsOpen = false;
+
+    private FrameLayout privateOverlay;
+    private FrameLayout privateContent;
+    private boolean privateOpen = false;
+    private UserHandle privateHandle;
+    private String privateDiagnostic = "";
+
+    private FrameLayout menuOverlay;
+    private boolean menuOpen = false;
+
+    // ------------------------------------------------------------ receivers
+
+    private final BroadcastReceiver batteryReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            updateBattery(intent);
+        }
+    };
+
+    private final BroadcastReceiver packageReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            refreshApps(true);
+        }
+    };
+
+    private final BroadcastReceiver profileReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (privateOpen) refreshPrivateSpace();
+        }
+    };
+
+    private final Runnable clockTick = new Runnable() {
+        @Override
+        public void run() {
+            updateClock();
+            updateDayYearProgress();
+            mainHandler.postDelayed(this, 6000L);
+        }
+    };
+
+    // ============================================================ lifecycle
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        loadAppearance();
+        buildUI();
+        registerReceiver(batteryReceiver,
+                new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        IntentFilter pkg = new IntentFilter();
+        pkg.addAction(Intent.ACTION_PACKAGE_ADDED);
+        pkg.addAction(Intent.ACTION_PACKAGE_REMOVED);
+        pkg.addAction(Intent.ACTION_PACKAGE_CHANGED);
+        pkg.addDataScheme("package");
+        registerReceiver(packageReceiver, pkg);
+        if (Build.VERSION.SDK_INT >= 35) {
+            IntentFilter prof = new IntentFilter();
+            prof.addAction("android.intent.action.PROFILE_AVAILABLE");
+            prof.addAction("android.intent.action.PROFILE_UNAVAILABLE");
+            registerReceiver(profileReceiver, prof);
+        }
+        refreshApps(true);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        applySystemBars();
+        updateClock();
+        mainHandler.removeCallbacks(clockTick);
+        mainHandler.postDelayed(clockTick, 6000L);
+        Intent sticky = registerReceiver(null,
+                new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (sticky != null) updateBattery(sticky);
+        refreshApps(false);
+        refreshHomeApps();
+        updateDayYearProgress();
+        updateCalendarWidget();
+        updateScreenTime();
+        maybeFetchWeather();
+        if (setDefaultView != null) {
+            setDefaultView.setVisibility(
+                    isDefaultHome() ? View.GONE : View.VISIBLE);
+        }
+        if (privateOpen) refreshPrivateSpace();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        mainHandler.removeCallbacks(clockTick);
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        try { unregisterReceiver(batteryReceiver); } catch (Exception ignored) { }
+        try { unregisterReceiver(packageReceiver); } catch (Exception ignored) { }
+        if (Build.VERSION.SDK_INT >= 35) {
+            try { unregisterReceiver(profileReceiver); } catch (Exception ignored) { }
+        }
+    }
+
+    /**
+     * Home press: reference onNewIntent emits onHomePress; JS only
+     * returns the pager to page 0 when the current route is the home
+     * screen. Settings/Tasks routes and search text are left as-is.
+     */
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (!settingsOpen && !tasksOpen && !privateOpen && !menuOpen
+                && pager != null && pager.page == 1) {
+            pager.goToPage(0, true);
+        }
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (menuOpen) { closeMenu(); return; }
+        if (tasksOpen) { closeTasks(); return; }
+        if (privateOpen) { closePrivateSpace(); return; }
+        if (settingsOpen) { settingsBack(); return; }
+        if (pager != null && pager.page == 1) { pager.goToPage(0, true); return; }
+        // On the home page, Back does nothing (launcher behaviour).
+    }
+
+    // ============================================================ appearance
+
+    private void loadAppearance() {
+        themeChoice = prefs.getString(KEY_THEME, "black");
+        if (themeRow(themeChoice) == null) themeChoice = "black";
+        fontChoice = prefs.getString(KEY_FONT, "roboto");
+        // Migrate v1.1 font ids to the reference font option names.
+        if ("default".equals(fontChoice)) fontChoice = "roboto";
+        if ("light".equals(fontChoice)) fontChoice = "opensanslight";
+        if ("serif".equals(fontChoice)) fontChoice = "iawriterquattro";
+        if ("mono".equals(fontChoice)) fontChoice = "menlo";
+        fontSizeChoice = prefs.getString(KEY_FONT_SIZE, "small");
+        // v1.1 sizes -> reference Small/Medium/Large scale factors.
+        if ("default".equals(fontSizeChoice)) fontSizeChoice = "small";
+        if ("xlarge".equals(fontSizeChoice)) fontSizeChoice = "large";
+        showBattery = prefs.getBoolean(KEY_SHOW_BATTERY, true);
+        showClock = prefs.getBoolean(KEY_SHOW_CLOCK, true);
+        showDate = prefs.getBoolean(KEY_SHOW_DATE, true);
+        showStatusBar = prefs.getBoolean(KEY_SHOW_STATUS_BAR, false);
+        showSearchBar = prefs.getBoolean(KEY_SHOW_SEARCH, false);
+        showAlphabet = prefs.getBoolean(KEY_SHOW_ALPHABET, true);
+        showSettingsButton = prefs.getBoolean(KEY_SHOW_SETTINGS_BUTTON, false);
+        showDayProgress = prefs.getBoolean(KEY_SHOW_DAY_PROGRESS, false);
+        showYearProgress = prefs.getBoolean(KEY_SHOW_YEAR_PROGRESS, false);
+        showCalendarWidget = prefs.getBoolean(KEY_SHOW_CALENDAR, false);
+        showWeather = prefs.getBoolean(KEY_SHOW_WEATHER, false);
+        weatherCelsius = prefs.getBoolean(KEY_WEATHER_CELSIUS, true);
+        showScreenTime = prefs.getBoolean(KEY_SHOW_SCREEN_TIME, false);
+        time24h = prefs.getBoolean(KEY_TIME_24H, false);
+        doubleTapLock = prefs.getBoolean(KEY_DOUBLE_TAP_LOCK, true);
+        notifGesture = prefs.getBoolean(KEY_NOTIF_GESTURE, true);
+    }
+
+    private String[] themeRow(String id) {
+        for (String[] row : THEMES) {
+            if (row[0].equals(id)) return row;
+        }
+        return null;
+    }
+
+    private int bgColor() { return Color.parseColor(themeRow(themeChoice)[2]); }
+    private int fgColor() { return Color.parseColor(themeRow(themeChoice)[3]); }
+    private int mutedColor() {
+        return Color.parseColor(themeRow(themeChoice)[4]);
+    }
+    private boolean lightBars() {
+        return "1".equals(themeRow(themeChoice)[5]);
+    }
+    private int buttonColor() {
+        return Color.parseColor(themeRow(themeChoice)[6]);
+    }
+
+    /** Weight-200 face for secondary/modal text (reference fontWeight 200). */
+    private Typeface typefaceLight() {
+        if ("iawriterquattro".equals(fontChoice)) return Typeface.SERIF;
+        if ("menlo".equals(fontChoice) || "iawritermono".equals(fontChoice)) {
+            return Typeface.MONOSPACE;
+        }
+        return Typeface.create("sans-serif-light", Typeface.NORMAL);
+    }
+
+    // Safe-area insets from WindowInsets (status bar hidden, so
+    // ignoring-visibility; cutout included). The reference pads its
+    // root by these insets. Dimen values are only a pre-inset
+    // fallback: status_bar_height alone understates a cutout phone.
+    private int statusBarHeightPx() {
+        if (insetTopPx > 0) return insetTopPx;
+        int id = getResources().getIdentifier(
+                "status_bar_height", "dimen", "android");
+        return id > 0 ? getResources().getDimensionPixelSize(id) : dp(24);
+    }
+
+    private int navBarHeightPx() {
+        if (insetBottomPx >= 0) return insetBottomPx;
+        int id = getResources().getIdentifier(
+                "navigation_bar_height", "dimen", "android");
+        return id > 0 ? getResources().getDimensionPixelSize(id) : dp(24);
+    }
+
+    // Home root padding = safe-area insets (reference mechanics).
+    // Fallbacks only cover the first frame before insets arrive.
+    private int safeTopPx() {
+        return safeInsetTopPx >= 0 ? safeInsetTopPx
+                : statusBarHeightPx();
+    }
+
+    private int safeBottomPx() {
+        return safeInsetBottomPx >= 0 ? safeInsetBottomPx
+                : navBarHeightPx();
+    }
+
+    private int safeLeftPx() {
+        return safeInsetLeftPx >= 0 ? safeInsetLeftPx : 0;
+    }
+
+    private int safeRightPx() {
+        return safeInsetRightPx >= 0 ? safeInsetRightPx : 0;
+    }
+
+    /**
+     * Reference press feedback is an opacity fade (TouchableOpacity,
+     * activeOpacity default 0.2), not a Material ripple/selector.
+     */
+    private void attachPressFade(final View view) {
+        view.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                int action = event.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    v.animate().alpha(0.2f).setDuration(120L).start();
+                    // Long-press opens a menu over the row, so the
+                    // row may never see ACTION_UP; restore anyway.
+                    v.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            v.animate().alpha(1f).setDuration(200L).start();
+                        }
+                    }, 1000L);
+                } else if (action == MotionEvent.ACTION_UP
+                        || action == MotionEvent.ACTION_CANCEL) {
+                    v.animate().alpha(1f).setDuration(200L).start();
+                }
+                return false;
+            }
+        });
+    }
+
+    // Closest built-in Android typeface for each named font option;
+    // no third-party font files are bundled.
+    private Typeface typeface() {
+        if ("iawriterquattro".equals(fontChoice)) return Typeface.SERIF;
+        if ("quicksand".equals(fontChoice)) {
+            return Typeface.create("sans-serif-medium", Typeface.NORMAL);
+        }
+        if ("menlo".equals(fontChoice) || "iawritermono".equals(fontChoice)) {
+            return Typeface.MONOSPACE;
+        }
+        if ("opensanslight".equals(fontChoice)
+                || "nunitolight".equals(fontChoice)) {
+            return Typeface.create("sans-serif-light", Typeface.NORMAL);
+        }
+        return Typeface.create("sans-serif", Typeface.NORMAL);
+    }
+
+    /**
+     * Reference typography: primary text (home favourites, app list,
+     * settings items) is 25sp scaled by the Font Size setting —
+     * Small 0.75 (default, 19sp), Medium 1.0 (25sp), Large 1.25
+     * (31sp). Clock (25sp), date/battery (12sp), alphabet (12sp)
+     * and screen titles (30sp) do not scale with that setting.
+     */
+    private float fontScale() {
+        if ("medium".equals(fontSizeChoice)) return 1.0f;
+        if ("large".equals(fontSizeChoice)) return 1.25f;
+        return 0.75f;
+    }
+
+    private float primarySp() {
+        return Math.round(25f * fontScale());
+    }
+
+    private int dp(float v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private TextView makeText(String text, float sp, int color) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        tv.setTextColor(color);
+        tv.setTypeface(typeface());
+        // React Native Text includes font padding by default; the
+        // reference line box is ~1.35x font size. Disabling it (v1.2)
+        // made every row shorter than the reference.
+        tv.setIncludeFontPadding(true);
+        return tv;
+    }
+
+    private void applySystemBars() {
+        Window window = getWindow();
+        window.setStatusBarColor(bgColor());
+        window.setNavigationBarColor(bgColor());
+        View decor = window.getDecorView();
+        // Edge-to-edge, like the reference's fullscreen window: the
+        // root starts at the physical screen top and the home
+        // column applies the safe-area inset exactly once. With
+        // decor-fits-system-windows the decor could inset the root
+        // as well, double-counting the top offset.
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false);
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController controller = decor.getWindowInsetsController();
+            if (controller != null) {
+                if (showStatusBar) {
+                    controller.show(WindowInsets.Type.statusBars());
+                } else {
+                    controller.hide(WindowInsets.Type.statusBars());
+                }
+                controller.setSystemBarsBehavior(
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                int appearance = lightBars()
+                        ? WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                        : 0;
+                controller.setSystemBarsAppearance(appearance,
+                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+            }
+        } else {
+            int flags = View.SYSTEM_UI_FLAG_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_LAYOUT_STABLE;
+            if (lightBars()) flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            decor.setSystemUiVisibility(flags);
+        }
+    }
+
+    /** Rebuild every screen after a theme/font/size change. */
+    private void rebuildUI() {
+        int page = pager != null ? pager.page : 0;
+        boolean wasSettings = settingsOpen;
+        List<String> stackCopy = new ArrayList<String>(settingsStack);
+        boolean wasPrivate = privateOpen;
+        boolean wasTasks = tasksOpen;
+        buildUI();
+        if (wasTasks) openTasks();
+        if (pager != null) pager.goToPage(page, false);
+        if (wasSettings && !stackCopy.isEmpty()) {
+            settingsStack.clear();
+            settingsStack.addAll(stackCopy);
+            settingsOpen = true;
+            settingsOverlay.setVisibility(View.VISIBLE);
+            showSettingsPage(settingsStack.get(settingsStack.size() - 1), false);
+        }
+        if (wasPrivate) {
+            privateOpen = true;
+            privateOverlay.setVisibility(View.VISIBLE);
+            refreshPrivateSpace();
+        }
+        refreshVisibleApps();
+        refreshHomeApps();
+        updateClock();
+        Intent sticky = registerReceiver(null,
+                new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (sticky != null) updateBattery(sticky);
+    }
+
+    // ============================================================ build UI
+
+    private void buildUI() {
+        root = new FrameLayout(this);
+        root.setBackgroundColor(bgColor());
+
+        pager = new PagerLayout(this);
+        homePage = buildHomePage();
+        listPage = buildListPage();
+        pager.addView(homePage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        pager.addView(listPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        pager.attachPages(homePage, listPage);
+        root.addView(pager, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        settingsOverlay = new FrameLayout(this);
+        settingsOverlay.setBackgroundColor(bgColor());
+        settingsOverlay.setVisibility(View.GONE);
+        settingsContent = new FrameLayout(this);
+        settingsOverlay.addView(settingsContent, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        root.addView(settingsOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        privateOverlay = new FrameLayout(this);
+        privateOverlay.setBackgroundColor(bgColor());
+        privateOverlay.setVisibility(View.GONE);
+        privateContent = new FrameLayout(this);
+        privateOverlay.addView(privateContent, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        root.addView(privateOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        menuOverlay = new FrameLayout(this);
+        // Modal backdrop: translucent black over the launcher.
+        menuOverlay.setBackgroundColor(Color.argb(179, 0, 0, 0));
+        menuOverlay.setVisibility(View.GONE);
+        menuOverlay.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { closeMenu(); }
+        });
+        root.addView(menuOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        tasksOverlay = new FrameLayout(this);
+        tasksOverlay.setBackgroundColor(bgColor());
+        tasksOverlay.setVisibility(View.GONE);
+        tasksContent = new FrameLayout(this);
+        tasksOverlay.addView(tasksContent, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        root.addView(tasksOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        settingsOpen = false;
+        privateOpen = false;
+        menuOpen = false;
+        tasksOpen = false;
+        if (Build.VERSION.SDK_INT >= 30) {
+            root.setOnApplyWindowInsetsListener(
+                    new View.OnApplyWindowInsetsListener() {
+                        @Override
+                        public WindowInsets onApplyWindowInsets(
+                                View v, WindowInsets insets) {
+                            android.graphics.Insets bars = insets
+                                    .getInsetsIgnoringVisibility(
+                                            WindowInsets.Type.statusBars()
+                                            | WindowInsets.Type
+                                                    .navigationBars());
+                            int top = bars.top;
+                            if (insets.getDisplayCutout() != null) {
+                                top = Math.max(top, insets
+                                        .getDisplayCutout()
+                                        .getSafeInsetTop());
+                            }
+                            // Safe-area insets the way the
+                            // reference library computes them:
+                            // visibility-aware, so a hidden status
+                            // bar contributes 0 and only the
+                            // display cutout counts at the top.
+                            android.graphics.Insets safe = insets
+                                    .getInsets(
+                                            WindowInsets.Type
+                                                    .statusBars()
+                                            | WindowInsets.Type
+                                                    .displayCutout()
+                                            | WindowInsets.Type
+                                                    .navigationBars());
+                            if (top != insetTopPx
+                                    || bars.bottom != insetBottomPx
+                                    || safe.top != safeInsetTopPx
+                                    || safe.bottom != safeInsetBottomPx
+                                    || safe.left != safeInsetLeftPx
+                                    || safe.right != safeInsetRightPx) {
+                                insetTopPx = top;
+                                insetBottomPx = bars.bottom;
+                                safeInsetTopPx = safe.top;
+                                safeInsetBottomPx = safe.bottom;
+                                safeInsetLeftPx = safe.left;
+                                safeInsetRightPx = safe.right;
+                                mainHandler.post(new Runnable() {
+                                    @Override
+                                    public void run() { rebuildUI(); }
+                                });
+                            }
+                            return insets;
+                        }
+                    });
+        }
+        setContentView(root);
+        applySystemBars();
+    }
+
+    // ------------------------------------------------------------ home page
+
+    private TextView widgetText(float sp, boolean visible) {
+        TextView tv = makeText("", sp, fgColor());
+        tv.setPadding(dp(5), dp(5), dp(5), dp(5));
+        tv.setVisibility(visible ? View.VISIBLE : View.GONE);
+        return tv;
+    }
+
+    private FrameLayout buildHomePage() {
+        FrameLayout page = new FrameLayout(this);
+        page.setBackgroundColor(bgColor());
+
+        // Reference home mechanics (from its code): the root pads
+        // itself by the visibility-aware safe-area insets on all
+        // four sides (status bar hidden => top is the display
+        // cutout inset only), header row flexGrow 0.1 containing a
+        // column with marginLeft/Right 21 and widget padding 5,
+        // favourites list flex 1 margin 10 with content centred
+        // vertically, optional footer settings button. Header
+        // order: clock, date, year-progress, day-progress,
+        // row[battery, screen time, weather], calendar,
+        // set-default-launcher button.
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setPadding(safeLeftPx(), safeTopPx(),
+                safeRightPx(), safeBottomPx());
+        column.setOnTouchListener(homeGestures());
+        page.addView(column, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.VERTICAL);
+        header.setOnTouchListener(homeGestures());
+        timeView = widgetText(25f, showClock);
+        attachPressFade(timeView);
+        timeView.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { openClockApp(); }
+        });
+        header.addView(timeView, wrap());
+        dateView = widgetText(12f, showDate);
+        attachPressFade(dateView);
+        dateView.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { openCalendarApp(); }
+        });
+        header.addView(dateView, wrap());
+        LinearLayout yearRow = new LinearLayout(this);
+        yearRow.setOrientation(LinearLayout.HORIZONTAL);
+        yearRow.setGravity(Gravity.CENTER_VERTICAL);
+        yearProgressView = widgetText(12f, showYearProgress);
+        yearRow.addView(yearProgressView, wrap());
+        TextView yearDismiss = makeText("\u2715", 10f, fgColor());
+        yearDismiss.setPadding(dp(15), dp(15), dp(15), dp(15));
+        yearDismiss.setContentDescription("Dismiss year progress");
+        attachPressFade(yearDismiss);
+        yearDismiss.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { dismissYearProgress(); }
+        });
+        yearRow.addView(yearDismiss, wrap());
+        yearProgressRow = yearRow;
+        header.addView(yearRow, wrap());
+        dayProgressView = widgetText(12f, showDayProgress);
+        header.addView(dayProgressView, wrap());
+
+        LinearLayout widgetRow = new LinearLayout(this);
+        widgetRow.setOrientation(LinearLayout.HORIZONTAL);
+        batteryView = widgetText(12f, showBattery);
+        // Reference battery widget has no tap action.
+        widgetRow.addView(batteryView, wrap());
+        screenTimeView = widgetText(12f, false);
+        attachPressFade(screenTimeView);
+        screenTimeView.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (screenTimeNeedsAccess) {
+                    try {
+                        startActivity(new Intent(
+                                Settings.ACTION_USAGE_ACCESS_SETTINGS));
+                    } catch (Exception ignored) { }
+                } else {
+                    try {
+                        Intent wellbeing = new Intent(Intent.ACTION_MAIN);
+                        wellbeing.setClassName(
+                                "com.google.android.apps.wellbeing",
+                                "com.google.android.apps.wellbeing.home."
+                                        + "TopLevelActivity");
+                        startActivity(wellbeing);
+                    } catch (Exception e) {
+                        updateScreenTime();
+                    }
+                }
+            }
+        });
+        widgetRow.addView(screenTimeView, wrap());
+        weatherView = widgetText(12f, false);
+        attachPressFade(weatherView);
+        weatherView.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { openWeather(); }
+        });
+        widgetRow.addView(weatherView, wrap());
+        header.addView(widgetRow, wrap());
+
+        calendarView = widgetText(12f, false);
+        attachPressFade(calendarView);
+        calendarView.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { openCalendarApp(); }
+        });
+        header.addView(calendarView, wrap());
+
+        setDefaultView = widgetText(12f, !isDefaultHome());
+        setDefaultView.setText("Set as default launcher");
+        setDefaultView.setPaintFlags(setDefaultView.getPaintFlags()
+                | Paint.UNDERLINE_TEXT_FLAG);
+        attachPressFade(setDefaultView);
+        setDefaultView.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { requestDefaultHome(); }
+        });
+        header.addView(setDefaultView, wrap());
+        View.OnLongClickListener widgetLongPress =
+                new View.OnLongClickListener() {
+                    @Override
+                    public boolean onLongClick(View v) {
+                        openSettingsFromGesture();
+                        return true;
+                    }
+                };
+        timeView.setOnLongClickListener(widgetLongPress);
+        dateView.setOnLongClickListener(widgetLongPress);
+        batteryView.setOnLongClickListener(widgetLongPress);
+        screenTimeView.setOnLongClickListener(widgetLongPress);
+        weatherView.setOnLongClickListener(widgetLongPress);
+        calendarView.setOnLongClickListener(widgetLongPress);
+        setDefaultView.setOnLongClickListener(widgetLongPress);
+
+        LinearLayout.LayoutParams headerParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        headerParams.leftMargin = dp(21);
+        headerParams.rightMargin = dp(21);
+        headerParams.weight = 0.1f;
+        column.addView(header, headerParams);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        scroll.setFillViewport(true);
+        scroll.setOnTouchListener(homeGestures());
+        homeScrollView = scroll;
+        homeAppsBox = new LinearLayout(this);
+        homeAppsBox.setOrientation(LinearLayout.VERTICAL);
+        homeAppsBox.setGravity(Gravity.CENTER_VERTICAL);
+        scroll.addView(homeAppsBox, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0);
+        scrollParams.weight = 1f;
+        scrollParams.setMargins(dp(10), dp(10), dp(10), dp(10));
+        column.addView(scroll, scrollParams);
+
+        if (showSettingsButton) {
+            // Footer: row marginLeft 26 marginBottom 5, icon
+            // "more-horiz" size 25 with welcome-style margins/padding.
+            TextView dots = makeText("\u2026", 25f, fgColor());
+            dots.setPadding(dp(8), dp(8), dp(8), dp(8));
+            dots.setContentDescription("Settings");
+            attachPressFade(dots);
+            dots.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) { openSettings(); }
+            });
+            LinearLayout.LayoutParams dotsParams =
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+            dotsParams.setMargins(dp(26) + dp(8), dp(8), dp(8),
+                    dp(5) + dp(8));
+            column.addView(dots, dotsParams);
+        }
+
+        // Drag-to-delete target, shown only while dragging a
+        // favourite (reference delete icon size 30, padding 20).
+        deleteZoneView = makeText("\uD83D\uDDD1", 30f, fgColor());
+        deleteZoneView.setPadding(dp(20), dp(20), dp(20), dp(20));
+        deleteZoneView.setContentDescription("Remove from favourites");
+        deleteZoneView.setVisibility(View.GONE);
+        FrameLayout.LayoutParams deleteParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        deleteParams.gravity = Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM;
+        deleteParams.bottomMargin = navBarHeightPx() + dp(10);
+        page.addView(deleteZoneView, deleteParams);
+        return page;
+    }
+
+    private ScrollView homeScrollView;
+    private boolean homeDragActive = false;
+
+    /**
+     * Reference home gestures (Gesture.Race): long-press 700ms ->
+     * Settings with impactLight haptic; fling down -> notification
+     * shade (prefNotifGesture); double-tap -> lock screen via
+     * accessibility service (prefDoubleTapLock), alert if the
+     * service is off. All suppressed while a favourite drag is
+     * active. Attached to empty home areas; favourite rows and
+     * tappable widgets consume their own touches.
+     */
+    private View.OnTouchListener homeGestures() {
+        return new View.OnTouchListener() {
+            private float downX;
+            private float downY;
+            private long downAt;
+            private long lastTapAt;
+            private float lastTapX;
+            private float lastTapY;
+            private boolean longPressFired;
+            private VelocityTracker tracker;
+            private final Runnable longPress = new Runnable() {
+                @Override
+                public void run() {
+                    if (homeDragActive) return;
+                    longPressFired = true;
+                    openSettingsFromGesture();
+                }
+            };
+
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                int action = event.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    downX = event.getX();
+                    downY = event.getY();
+                    downAt = System.currentTimeMillis();
+                    longPressFired = false;
+                    if (tracker != null) tracker.recycle();
+                    tracker = VelocityTracker.obtain();
+                    tracker.addMovement(event);
+                    mainHandler.postDelayed(longPress, 700L);
+                } else if (action == MotionEvent.ACTION_MOVE) {
+                    if (tracker != null) tracker.addMovement(event);
+                    float slop = ViewConfiguration.get(MainActivity.this)
+                            .getScaledTouchSlop();
+                    if (Math.abs(event.getX() - downX) > slop
+                            || Math.abs(event.getY() - downY) > slop) {
+                        mainHandler.removeCallbacks(longPress);
+                    }
+                } else if (action == MotionEvent.ACTION_UP
+                        || action == MotionEvent.ACTION_CANCEL) {
+                    mainHandler.removeCallbacks(longPress);
+                    if (action == MotionEvent.ACTION_UP
+                            && !longPressFired && !homeDragActive) {
+                        float dx = event.getX() - downX;
+                        float dy = event.getY() - downY;
+                        long now = System.currentTimeMillis();
+                        float vy = 0f;
+                        if (tracker != null) {
+                            tracker.addMovement(event);
+                            tracker.computeCurrentVelocity(1000);
+                            vy = tracker.getYVelocity();
+                        }
+                        boolean scrollAtTop = homeScrollView == null
+                                || homeScrollView.getScrollY() <= 0;
+                        if (notifGesture && scrollAtTop
+                                && dy > dp(60) && vy > dp(700)
+                                && Math.abs(dy) > Math.abs(dx)) {
+                            openNotificationShade();
+                            lastTapAt = 0L;
+                        } else if (Math.abs(dx) < dp(24)
+                                && Math.abs(dy) < dp(24)
+                                && now - downAt < 300L) {
+                            if (doubleTapLock
+                                    && now - lastTapAt < 350L
+                                    && Math.abs(event.getX() - lastTapX)
+                                            < dp(48)
+                                    && Math.abs(event.getY() - lastTapY)
+                                            < dp(48)) {
+                                lastTapAt = 0L;
+                                doubleTapLockAction();
+                            } else {
+                                lastTapAt = now;
+                                lastTapX = event.getX();
+                                lastTapY = event.getY();
+                            }
+                        }
+                    }
+                    if (tracker != null) {
+                        tracker.recycle();
+                        tracker = null;
+                    }
+                }
+                return false;
+            }
+        };
+    }
+
+    private void openSettingsFromGesture() {
+        if (root != null) {
+            root.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.CLOCK_TICK);
+        }
+        openSettings();
+    }
+
+    private void openNotificationShade() {
+        try {
+            Object service = getSystemService("statusbar");
+            if (service == null) return;
+            Method expand = service.getClass()
+                    .getMethod("expandNotificationsPanel");
+            expand.invoke(service);
+        } catch (Throwable ignored) { }
+    }
+
+    private void doubleTapLockAction() {
+        if (LockAccessibilityService.lockNow()) {
+            if (root != null) {
+                root.performHapticFeedback(
+                        android.view.HapticFeedbackConstants.CLOCK_TICK);
+            }
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Turn on TakeBack's accessibility service in "
+                        + "Android's settings to use this feature")
+                .setMessage("This service has the sole purpose of "
+                        + "letting you quickly turn off your phone's "
+                        + "screen with a gesture. It does not collect "
+                        + "or share any data.")
+                .setPositiveButton("Yes",
+                        new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface d, int w) {
+                                try {
+                                    startActivity(new Intent(
+                                            Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                                } catch (Exception ignored) { }
+                            }
+                        })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private LinearLayout.LayoutParams wrap() {
+        return new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+    }
+
+    // ------------------------------------------------------------ app list page
+
+    private FrameLayout buildListPage() {
+        FrameLayout page = new FrameLayout(this);
+        page.setBackgroundColor(bgColor());
+
+        appListView = new ListView(this);
+        appListView.setDivider(null);
+        appListView.setDividerHeight(0);
+        appListView.setVerticalScrollBarEnabled(false);
+        appListView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        appListView.setCacheColorHint(Color.TRANSPARENT);
+        appListView.setSelector(android.R.color.transparent);
+        appListView.setPadding(0, showSearchBar ? statusBarHeightPx() + dp(73) + dp(89) : dp(89), 0, dp(48));
+        appListView.setClipToPadding(false);
+        appAdapter = new AppListAdapter();
+        appListView.setAdapter(appAdapter);
+        page.addView(appListView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        alphabetView = new AlphabetIndexView(this);
+        alphabetView.setVisibility(showAlphabet ? View.VISIBLE : View.GONE);
+        FrameLayout.LayoutParams alphaParams = new FrameLayout.LayoutParams(
+                Math.round(getResources().getDisplayMetrics().widthPixels
+                        * 0.10f),
+                ViewGroup.LayoutParams.MATCH_PARENT);
+        alphaParams.gravity = Gravity.RIGHT;
+        page.addView(alphabetView, alphaParams);
+
+        // Letter bubble shown while scrubbing the alphabet index:
+        // 60dp dark circle, bold white 22sp letter.
+        charBubble = new TextView(this);
+        charBubble.setGravity(Gravity.CENTER);
+        charBubble.setTextColor(Color.WHITE);
+        charBubble.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f);
+        charBubble.setTypeface(typeface(), Typeface.BOLD);
+        charBubble.setPadding(dp(10), 0, 0, 0);
+        GradientDrawable bubbleBg = new GradientDrawable();
+        bubbleBg.setShape(GradientDrawable.OVAL);
+        bubbleBg.setColor(Color.rgb(18, 18, 18));
+        charBubble.setBackground(bubbleBg);
+        charBubble.setVisibility(View.GONE);
+        FrameLayout.LayoutParams bubbleParams = new FrameLayout.LayoutParams(
+                dp(60), dp(60));
+        bubbleParams.gravity = Gravity.RIGHT | Gravity.TOP;
+        bubbleParams.rightMargin = dp(56);
+        page.addView(charBubble, bubbleParams);
+
+        if (showSearchBar) {
+            searchView = new EditText(this);
+            searchView.setHint("Search Apps");
+            searchView.setSingleLine(true);
+            searchView.setTextColor(fgColor());
+            searchView.setHintTextColor(mutedColor());
+            searchView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+            searchView.setTypeface(typeface());
+            searchView.setIncludeFontPadding(true);
+            searchView.setBackgroundTintList(
+                    ColorStateList.valueOf(fgColor()));
+            searchView.setPadding(dp(20), dp(4), dp(10), dp(4));
+            if (!searchQuery.isEmpty()) {
+                searchView.setText(searchQuery);
+                searchView.setSelection(searchQuery.length());
+            }
+            searchView.addTextChangedListener(new TextWatcher() {
+                @Override
+                public void beforeTextChanged(CharSequence cs, int a,
+                                              int b, int c) { }
+                @Override
+                public void onTextChanged(CharSequence cs, int a,
+                                          int b, int c) {
+                    searchQuery = cs == null ? "" : cs.toString();
+                    refreshVisibleApps();
+                }
+                @Override
+                public void afterTextChanged(Editable e) { }
+            });
+            FrameLayout.LayoutParams searchParams =
+                    new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, dp(65));
+            searchParams.leftMargin = dp(8);
+            searchParams.rightMargin = dp(8);
+            searchParams.topMargin = statusBarHeightPx() + dp(4);
+            page.addView(searchView, searchParams);
+        } else {
+            searchView = null;
+        }
+        return page;
+    }
+
+    private class AppListAdapter extends BaseAdapter {
+        @Override
+        public int getCount() { return visibleApps.size() + 1; } // + Private Space
+
+        @Override
+        public Object getItem(int position) {
+            return position < visibleApps.size() ? visibleApps.get(position) : null;
+        }
+
+        @Override
+        public long getItemId(int position) { return position; }
+
+        @Override
+        public View getView(int position, View convertView, ViewGroup parent) {
+            TextView row;
+            if (convertView instanceof TextView) {
+                row = (TextView) convertView;
+            } else {
+                row = new TextView(MainActivity.this);
+                row.setSingleLine(true);
+                row.setEllipsize(TextUtils.TruncateAt.END);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                attachPressFade(row);
+            }
+            // Reference row: container height = scaled font + 20,
+            // margin 5 top/bottom (pitch = font + 30), glyph x =
+            // 5 margin + 20 paddingLeft + 10 text margin + 8 padding.
+            row.setPadding(dp(43), 0,
+                    Math.round(getResources().getDisplayMetrics()
+                            .widthPixels * 0.10f), 0);
+            row.setLayoutParams(new ListView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(primarySp() + 30f)));
+            row.setTextSize(TypedValue.COMPLEX_UNIT_SP, primarySp());
+            row.setTextColor(fgColor());
+            row.setTypeface(typeface());
+            row.setIncludeFontPadding(true);
+            row.setAlpha(1f);
+            if (position < visibleApps.size()) {
+                final AppEntry entry = visibleApps.get(position);
+                row.setText(entry.label);
+                row.setContentDescription(entry.label);
+                row.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        clearSearchAndKeyboard();
+                        launchApp(entry, v);
+                    }
+                });
+                row.setOnLongClickListener(new View.OnLongClickListener() {
+                    @Override
+                    public boolean onLongClick(View v) {
+                        v.performHapticFeedback(android.view
+                                .HapticFeedbackConstants.KEYBOARD_TAP);
+                        showAppMenu(entry);
+                        return true;
+                    }
+                });
+            } else {
+                row.setText("Private Space");
+                row.setContentDescription("Private Space");
+                row.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) { openPrivateSpace(); }
+                });
+                row.setOnLongClickListener(null);
+                row.setLongClickable(false);
+            }
+            return row;
+        }
+    }
+
+    /** Alphabet index down the right edge; touch/drag jumps the list. */
+    private class AlphabetIndexView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private List<String> letters = new ArrayList<String>();
+        private String lastLetter = "";
+
+        AlphabetIndexView(Context context) {
+            super(context);
+            setContentDescription("Alphabet index");
+        }
+
+        void setLetters(List<String> newLetters) {
+            letters = newLetters;
+            invalidate();
+        }
+
+        private float letterHeight() { return dp(16.333f); }
+        private float currentIndex = -1f;
+
+        private float bandTop() {
+            // Reference: character container absolute, bottom 150
+            // inside the safe-area height (above the nav inset).
+            float band = letters.size() * letterHeight();
+            float top = getHeight() - navBarHeightPx() - dp(150) - band;
+            return Math.max(dp(90), top);
+        }
+
+        private float shiftFor(int i) {
+            if (currentIndex < 0f) return 0f;
+            float dist = Math.abs(i - currentIndex) / 5f;
+            return (float) (dp(60) * 1.7 * Math.exp(-(dist * dist) / 2.0));
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            if (letters.isEmpty() || getHeight() == 0) return;
+            paint.setColor(fgColor());
+            paint.setTypeface(typeface());
+            paint.setTextSize(TypedValue.applyDimension(
+                    TypedValue.COMPLEX_UNIT_SP, 12f,
+                    getResources().getDisplayMetrics()));
+            paint.setTextAlign(Paint.Align.CENTER);
+            float top = bandTop();
+            float lh = letterHeight();
+            for (int i = 0; i < letters.size(); i++) {
+                float y = top + i * lh + lh * 0.76f;
+                canvas.drawText(letters.get(i),
+                        getWidth() / 2f - shiftFor(i), y, paint);
+            }
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN
+                    || action == MotionEvent.ACTION_MOVE) {
+                if (letters.isEmpty()) return true;
+                float top = bandTop();
+                int idx = (int) ((event.getY() - top) / letterHeight());
+                if (idx < 0) idx = 0;
+                if (idx >= letters.size()) idx = letters.size() - 1;
+                String letter = letters.get(idx);
+                currentIndex = (event.getY() - top) / letterHeight();
+                invalidate();
+                showCharBubble(letter, event.getY(), shiftFor(idx));
+                if (!letter.equals(lastLetter) || action == MotionEvent.ACTION_DOWN) {
+                    lastLetter = letter;
+                    jumpToLetter(letter);
+                    performHapticFeedback(
+                            android.view.HapticFeedbackConstants.KEYBOARD_TAP);
+                }
+                return true;
+            }
+            if (action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL) {
+                lastLetter = "";
+                currentIndex = -1f;
+                invalidate();
+                hideCharBubble();
+                return true;
+            }
+            return super.onTouchEvent(event);
+        }
+    }
+
+    private void showCharBubble(String letter, float touchY, float shiftPx) {
+        if (charBubble == null) return;
+        charBubble.setText(letter);
+        FrameLayout.LayoutParams params =
+                (FrameLayout.LayoutParams) charBubble.getLayoutParams();
+        params.topMargin = Math.round(touchY - dp(30));
+        params.rightMargin = dp(21) + Math.round(shiftPx);
+        charBubble.setLayoutParams(params);
+        charBubble.setVisibility(View.VISIBLE);
+    }
+
+    private void hideCharBubble() {
+        if (charBubble != null) charBubble.setVisibility(View.GONE);
+    }
+
+    private List<String> hiddenAppIds() {
+        List<String> ids = new ArrayList<String>();
+        String stored = prefs.getString(KEY_HIDDEN_APPS, "");
+        if (stored != null && !stored.isEmpty()) {
+            for (String id : stored.split(",")) {
+                if (!id.trim().isEmpty()) ids.add(id.trim());
+            }
+        }
+        return ids;
+    }
+
+    private void saveHiddenAppIds(List<String> ids) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < ids.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(ids.get(i));
+        }
+        prefs.edit().putString(KEY_HIDDEN_APPS, sb.toString()).apply();
+    }
+
+    private JSONObject renames() {
+        try {
+            String stored = prefs.getString(KEY_RENAMES, "{}");
+            return new JSONObject(stored == null ? "{}" : stored);
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    private String displayLabel(String pkg, String original) {
+        String renamed = renames().optString(pkg, "");
+        return renamed.trim().isEmpty() ? original : renamed.trim();
+    }
+
+    /** App list = all apps minus hidden, filtered by search text. */
+    private void refreshVisibleApps() {
+        List<String> hidden = hiddenAppIds();
+        String query = searchQuery == null ? ""
+                : searchQuery.trim().toLowerCase(Locale.ENGLISH);
+        visibleApps.clear();
+        for (AppEntry e : allApps) {
+            if (hidden.contains(e.packageName)) continue;
+            if (!query.isEmpty()
+                    && !e.label.toLowerCase(Locale.ENGLISH).contains(query)) {
+                continue;
+            }
+            visibleApps.add(e);
+        }
+        if (appAdapter != null) appAdapter.notifyDataSetChanged();
+        refreshAlphabet();
+    }
+
+    private void jumpToLetter(String letter) {
+        for (int i = 0; i < visibleApps.size(); i++) {
+            if (firstLetter(visibleApps.get(i).label).equals(letter)) {
+                appListView.setSelectionFromTop(i,
+                        Math.round(appListView.getHeight() * 0.3f));
+                return;
+            }
+        }
+    }
+
+    private String firstLetter(String label) {
+        if (label == null || label.trim().isEmpty()) return "#";
+        char c = Character.toUpperCase(label.trim().charAt(0));
+        return (c >= 'A' && c <= 'Z') ? String.valueOf(c) : "#";
+    }
+
+    private void refreshAlphabet() {
+        if (alphabetView == null) return;
+        List<String> letters = new ArrayList<String>();
+        for (AppEntry e : visibleApps) {
+            String l = firstLetter(e.label);
+            if (!letters.contains(l)) letters.add(l);
+        }
+        Collections.sort(letters, new Comparator<String>() {
+            @Override
+            public int compare(String a, String b) {
+                if ("#".equals(a)) return 1;
+                if ("#".equals(b)) return -1;
+                return a.compareTo(b);
+            }
+        });
+        alphabetView.setLetters(letters);
+    }
+
+    // ============================================================ pager
+
+    /**
+     * Two full-screen pages side by side. Horizontal drags are
+     * intercepted only after direction lock (horizontal wins over
+     * vertical), then both pages follow the finger continuously —
+     * home sliding out left while the app list slides in from the
+     * right, both partially visible mid-gesture. Release snaps to
+     * a page by distance + velocity. Vertical list scrolling and
+     * alphabet-index dragging are never intercepted.
+     */
+    private class PagerLayout extends FrameLayout {
+        int page = 0; // 0 home, 1 app list
+        private View home;
+        private View list;
+        private float offset = 0f; // 0 = home, width = list
+        private float downX;
+        private float downY;
+        private float startOffset;
+        private boolean directionLocked = false;
+        private boolean horizontal = false;
+        private boolean dragging = false;
+        private VelocityTracker velocityTracker;
+        private ValueAnimator snapAnimator;
+        private float settleVelocity = 0f;
+        private final int touchSlop;
+
+        PagerLayout(Context context) {
+            super(context);
+            touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
+        }
+
+        void attachPages(View homePageView, View listPageView) {
+            home = homePageView;
+            list = listPageView;
+            applyOffset();
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            if (!dragging) {
+                offset = page * (float) w;
+            }
+            applyOffset();
+        }
+
+        private void applyOffset() {
+            if (home == null || list == null) return;
+            float w = getWidth();
+            home.setTranslationX(-offset);
+            list.setTranslationX(w - offset);
+        }
+
+        void goToPage(final int target, boolean animate) {
+            page = target;
+            if (snapAnimator != null) snapAnimator.cancel();
+            final float from = offset;
+            final float to = target * (float) getWidth();
+            if (!animate || getWidth() == 0 || from == to) {
+                offset = to;
+                applyOffset();
+                return;
+            }
+            snapAnimator = ValueAnimator.ofFloat(from, to);
+            long duration = 250L;
+            if (settleVelocity > 0f) {
+                duration = Math.round(4f * 1000f
+                        * Math.abs(to - from) / settleVelocity);
+            } else {
+                duration = Math.round(100f * (Math.abs(to - from)
+                        / Math.max(1f, getWidth()) + 1f));
+            }
+            if (duration < 120L) duration = 120L;
+            if (duration > 600L) duration = 600L;
+            snapAnimator.setDuration(duration);
+            // ViewPager quintic ease-out: (t-1)^5 + 1.
+            snapAnimator.setInterpolator(
+                    new android.view.animation.Interpolator() {
+                        @Override
+                        public float getInterpolation(float t) {
+                            float u = t - 1f;
+                            return u * u * u * u * u + 1f;
+                        }
+                    });
+            snapAnimator.addUpdateListener(
+                    new ValueAnimator.AnimatorUpdateListener() {
+                        @Override
+                        public void onAnimationUpdate(ValueAnimator animation) {
+                            offset = ((Float) animation.getAnimatedValue())
+                                    .floatValue();
+                            applyOffset();
+                        }
+                    });
+            snapAnimator.start();
+        }
+
+        @Override
+        public boolean onInterceptTouchEvent(MotionEvent event) {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                downX = event.getX();
+                downY = event.getY();
+                startOffset = offset;
+                directionLocked = false;
+                horizontal = false;
+                dragging = false;
+                if (snapAnimator != null) snapAnimator.cancel();
+                if (velocityTracker != null) velocityTracker.recycle();
+                velocityTracker = VelocityTracker.obtain();
+                velocityTracker.addMovement(event);
+                return false;
+            }
+            if (velocityTracker != null) velocityTracker.addMovement(event);
+            if (action == MotionEvent.ACTION_MOVE) {
+                float dx = event.getX() - downX;
+                float dy = event.getY() - downY;
+                if (!directionLocked
+                        && (Math.abs(dx) > touchSlop
+                        || Math.abs(dy) > touchSlop)) {
+                    directionLocked = true;
+                    // Alphabet index owns its strip on the list page.
+                    boolean onAlphabet = page == 1 && showAlphabet
+                            && downX > getWidth() * 0.90f;
+                    horizontal = !onAlphabet
+                            && Math.abs(dx) > Math.abs(dy);
+                    if (horizontal) {
+                        dragging = true;
+                        return true; // child gets ACTION_CANCEL
+                    }
+                }
+                return dragging;
+            }
+            if (action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL) {
+                return dragging;
+            }
+            return false;
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            int action = event.getActionMasked();
+            if (velocityTracker != null) velocityTracker.addMovement(event);
+            if (action == MotionEvent.ACTION_MOVE && dragging) {
+                float dx = event.getX() - downX;
+                float w = getWidth();
+                offset = startOffset - dx;
+                if (offset < 0f) offset = 0f;
+                if (offset > w) offset = w;
+                applyOffset();
+                return true;
+            }
+            if (action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL) {
+                if (dragging) {
+                    float vx = 0f;
+                    if (velocityTracker != null) {
+                        velocityTracker.computeCurrentVelocity(1000);
+                        vx = velocityTracker.getXVelocity();
+                    }
+                    int target;
+                    float w = Math.max(1f, getWidth());
+                    float dragDelta = offset - startOffset;
+                    settleVelocity = Math.abs(vx);
+                    if (action == MotionEvent.ACTION_CANCEL) {
+                        target = page;
+                        settleVelocity = 0f;
+                    } else if (vx < -dp(400) && dragDelta > dp(25)) {
+                        target = 1; // fling left -> app list
+                    } else if (vx > dp(400) && dragDelta < -dp(25)) {
+                        target = 0; // fling right -> home
+                    } else {
+                        target = offset > w / 2f ? 1 : 0;
+                        if (target == page) settleVelocity = 0f;
+                    }
+                    dragging = false;
+                    goToPage(target, true);
+                    settleVelocity = 0f;
+                }
+                if (velocityTracker != null) {
+                    velocityTracker.recycle();
+                    velocityTracker = null;
+                }
+                return true;
+            }
+            return dragging || super.onTouchEvent(event);
+        }
+    }
+
+    // ============================================================ clock / battery
+
+    private void updateClock() {
+        if (timeView == null) return;
+        // Reference: 12h uses locale LT ("2:37 AM"), 24h uses
+        // "HH:mm"; date "dddd, Do MMMM".
+        String pattern = time24h ? "HH:mm" : "h:mm a";
+        String time = new SimpleDateFormat(pattern, Locale.ENGLISH)
+                .format(new Date());
+        if (!time.contentEquals(timeView.getText())) {
+            timeView.setText(time);
+        }
+        if (dateView != null) {
+            java.util.Calendar cal = java.util.Calendar.getInstance();
+            String date = new SimpleDateFormat("EEEE, ", Locale.ENGLISH)
+                    .format(cal.getTime())
+                    + cal.get(java.util.Calendar.DAY_OF_MONTH)
+                    + ordinalSuffix(cal.get(java.util.Calendar.DAY_OF_MONTH))
+                    + new SimpleDateFormat(" MMMM", Locale.ENGLISH)
+                            .format(cal.getTime());
+            if (!date.contentEquals(dateView.getText())) {
+                dateView.setText(date);
+            }
+        }
+    }
+
+    private String ordinalSuffix(int day) {
+        if (day >= 11 && day <= 13) return "th";
+        switch (day % 10) {
+            case 1: return "st";
+            case 2: return "nd";
+            case 3: return "rd";
+            default: return "th";
+        }
+    }
+
+    private void updateBattery(Intent intent) {
+        if (batteryView == null || intent == null) return;
+        int level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+        int scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+        int status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+        int plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+        if (level < 0 || scale <= 0) return;
+        int pct = Math.round(level * 100f / scale);
+        boolean charging = plugged != 0
+                || status == BatteryManager.BATTERY_STATUS_CHARGING
+                || status == BatteryManager.BATTERY_STATUS_FULL;
+        // Reference: "+" prefix while plugged in, then "87%".
+        batteryView.setText((charging ? "+" : "") + pct + "%");
+    }
+
+    // ---- day / year progress widgets ----
+    private String progressBar(double ratio) {
+        int filled = (int) Math.round(ratio * 15.0);
+        filled = Math.max(0, Math.min(15, filled));
+        StringBuilder bar = new StringBuilder();
+        for (int i = 0; i < 15; i++) {
+            bar.append(i < filled ? "\u2593" : "\u2591");
+        }
+        return bar.toString();
+    }
+
+    private void updateDayYearProgress() {
+        java.util.Calendar now = java.util.Calendar.getInstance();
+        if (dayProgressView != null) {
+            int minutes = now.get(java.util.Calendar.HOUR_OF_DAY) * 60
+                    + now.get(java.util.Calendar.MINUTE);
+            double ratio = minutes / 1440.0;
+            int pct = (int) Math.round(ratio * 100.0);
+            dayProgressView.setText("Day in progress " + pct + "%\n"
+                    + progressBar(ratio));
+            dayProgressView.setVisibility(
+                    showDayProgress ? View.VISIBLE : View.GONE);
+        }
+        if (yearProgressView != null) {
+            int dayOfYear = now.get(java.util.Calendar.DAY_OF_YEAR);
+            double ratio = dayOfYear / 366.0;
+            int pct = (int) Math.floor(ratio * 100.0);
+            int dismissed = prefs.getInt(KEY_YIP_DISMISSED, -1);
+            yearProgressView.setText("Year in progress " + pct + "%\n"
+                    + progressBar(ratio));
+            boolean visible = showYearProgress && dismissed != pct;
+            yearProgressView.setVisibility(
+                    visible ? View.VISIBLE : View.GONE);
+            if (yearProgressRow != null) {
+                yearProgressRow.setVisibility(
+                        visible ? View.VISIBLE : View.GONE);
+            }
+        }
+    }
+
+    private void dismissYearProgress() {
+        java.util.Calendar now = java.util.Calendar.getInstance();
+        int pct = (int) Math.floor(
+                now.get(java.util.Calendar.DAY_OF_YEAR) / 366.0 * 100.0);
+        prefs.edit().putInt(KEY_YIP_DISMISSED, pct).apply();
+        showToast("Year in progress will be shown again with each "
+                + "increment in %");
+        updateDayYearProgress();
+    }
+
+    // ---- calendar widget (next event; READ_CALENDAR only when on) ----
+    private void updateCalendarWidget() {
+        if (calendarView == null) return;
+        calendarView.setVisibility(
+                showCalendarWidget ? View.VISIBLE : View.GONE);
+        if (!showCalendarWidget) return;
+        if (checkSelfPermission(Manifest.permission.READ_CALENDAR)
+                != PackageManager.PERMISSION_GRANTED) {
+            calendarView.setText("Calendar");
+            calendarView.setVisibility(View.VISIBLE);
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String text = "";
+                try {
+                    long nowMs = System.currentTimeMillis();
+                    Uri.Builder builder = CalendarContract.Instances
+                            .CONTENT_URI.buildUpon();
+                    java.util.Calendar dayStart =
+                            java.util.Calendar.getInstance();
+                    dayStart.set(java.util.Calendar.HOUR_OF_DAY, 0);
+                    dayStart.set(java.util.Calendar.MINUTE, 0);
+                    dayStart.set(java.util.Calendar.SECOND, 0);
+                    dayStart.set(java.util.Calendar.MILLISECOND, 0);
+                    android.content.ContentUris.appendId(builder,
+                            dayStart.getTimeInMillis());
+                    android.content.ContentUris.appendId(builder,
+                            dayStart.getTimeInMillis() + 86400000L);
+                    android.database.Cursor cursor = getContentResolver()
+                            .query(builder.build(),
+                                    new String[] {
+                                            CalendarContract.Instances.TITLE,
+                                            CalendarContract.Instances.BEGIN,
+                                            CalendarContract.Instances.END,
+                                            CalendarContract.Instances.ALL_DAY },
+                                    null, null,
+                                    CalendarContract.Instances.BEGIN
+                                            + " ASC");
+                    if (cursor != null) {
+                        while (cursor.moveToNext()) {
+                            String title = cursor.getString(0);
+                            long begin = cursor.getLong(1);
+                            long endMs = cursor.getLong(2);
+                            boolean allDay = cursor.getInt(3) != 0;
+                            if (endMs <= nowMs) continue;
+                            if (allDay) {
+                                text = title == null ? "" : title;
+                            } else {
+                                String when = new SimpleDateFormat(
+                                        time24h ? "HH:mm" : "h:mm a",
+                                        Locale.ENGLISH)
+                                        .format(new Date(begin));
+                                text = when + " "
+                                        + (title == null ? "" : title);
+                            }
+                            break;
+                        }
+                        cursor.close();
+                    }
+                } catch (Exception ignored) { }
+                final String result = text;
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (calendarView != null) {
+                            calendarView.setText(result);
+                            calendarView.setVisibility(showCalendarWidget
+                                    && !result.isEmpty()
+                                            ? View.VISIBLE : View.GONE);
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    // ---- screen time (UsageStats; needs usage-access grant) ----
+    private String formatScreenTime(long ms) {
+        long totalMinutes = ms / 60000L;
+        long hours = totalMinutes / 60L;
+        long minutes = totalMinutes % 60L;
+        if (hours > 0) return hours + "h " + minutes + "m";
+        return minutes + "m";
+    }
+
+    private void updateScreenTime() {
+        if (screenTimeView != null) {
+            screenTimeView.setVisibility(
+                    showScreenTime ? View.VISIBLE : View.GONE);
+        }
+        if (!showScreenTime) return;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                long total = 0L;
+                final java.util.Map<String, Long> byPkg =
+                        new HashMap<String, Long>();
+                try {
+                    UsageStatsManager manager = (UsageStatsManager)
+                            getSystemService(Context.USAGE_STATS_SERVICE);
+                    java.util.Calendar start =
+                            java.util.Calendar.getInstance();
+                    start.set(java.util.Calendar.HOUR_OF_DAY, 0);
+                    start.set(java.util.Calendar.MINUTE, 0);
+                    start.set(java.util.Calendar.SECOND, 0);
+                    start.set(java.util.Calendar.MILLISECOND, 0);
+                    List<UsageStats> stats = manager.queryUsageStats(
+                            UsageStatsManager.INTERVAL_DAILY,
+                            start.getTimeInMillis(),
+                            System.currentTimeMillis());
+                    if (stats != null) {
+                        for (UsageStats stat : stats) {
+                            long fg = stat.getTotalTimeInForeground();
+                            if (fg <= 0) continue;
+                            total += fg;
+                            Long prev = byPkg.get(stat.getPackageName());
+                            byPkg.put(stat.getPackageName(),
+                                    (prev == null ? 0L : prev.longValue())
+                                            + fg);
+                        }
+                    }
+                } catch (Exception ignored) { }
+                final long totalMs = total;
+                final boolean needsAccess = byPkg.isEmpty();
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        screenTimeByPkg.clear();
+                        screenTimeByPkg.putAll(byPkg);
+                        screenTimeNeedsAccess = needsAccess;
+                        if (screenTimeView != null) {
+                            screenTimeView.setText(needsAccess
+                                    ? "Grant Usage Permission"
+                                    : totalMs <= 0 ? "0"
+                                            : formatScreenTime(totalMs));
+                            screenTimeView.setVisibility(showScreenTime
+                                    ? View.VISIBLE : View.GONE);
+                        }
+                        refreshHomeApps();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    // ---- weather (Open-Meteo, no API key; location only when on) ----
+    private void maybeFetchWeather() {
+        if (weatherView != null) {
+            weatherView.setVisibility(
+                    showWeather ? View.VISIBLE : View.GONE);
+            if (!weatherText.isEmpty()) weatherView.setText(weatherText);
+        }
+        if (!showWeather) return;
+        if (System.currentTimeMillis() - weatherFetchedAt < 60L * 60000L
+                && !weatherText.isEmpty()) {
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+                != PackageManager.PERMISSION_GRANTED) {
+            if (weatherText.isEmpty()) {
+                weatherView.setText("Grant Permission for Weather");
+                weatherView.setVisibility(View.VISIBLE);
+            }
+            return;
+        }
+        Location location = null;
+        try {
+            LocationManager manager = (LocationManager)
+                    getSystemService(Context.LOCATION_SERVICE);
+            for (String provider : manager.getProviders(true)) {
+                Location candidate = manager.getLastKnownLocation(provider);
+                if (candidate != null && (location == null
+                        || candidate.getTime() > location.getTime())) {
+                    location = candidate;
+                }
+            }
+        } catch (Exception ignored) { }
+        if (location == null) {
+            if (weatherText.isEmpty()) {
+                weatherView.setText("Grant Permission for Weather");
+                weatherView.setVisibility(View.VISIBLE);
+            }
+            return;
+        }
+        final double lat = location.getLatitude();
+        final double lon = location.getLongitude();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String text = "";
+                HttpURLConnection conn = null;
+                try {
+                    String unit = weatherCelsius ? "celsius" : "fahrenheit";
+                    URL url = new URL("https://api.open-meteo.com/v1/"
+                            + "forecast?latitude=" + lat + "&longitude="
+                            + lon + "&current=temperature_2m,weather_code"
+                            + "&temperature_unit=" + unit);
+                    conn = (HttpURLConnection) url.openConnection();
+                    conn.setConnectTimeout(8000);
+                    conn.setReadTimeout(8000);
+                    BufferedReader reader = new BufferedReader(
+                            new InputStreamReader(conn.getInputStream(),
+                                    "UTF-8"));
+                    StringBuilder body = new StringBuilder();
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        body.append(line);
+                    }
+                    reader.close();
+                    JSONObject json = new JSONObject(body.toString());
+                    JSONObject current = json.optJSONObject("current");
+                    if (current != null) {
+                        double temp = current.optDouble(
+                                "temperature_2m", Double.NaN);
+                        if (!Double.isNaN(temp)) {
+                            text = Math.round(temp) + "\u00B0"
+                                    + (weatherCelsius ? "C" : "F") + " "
+                                    + weatherDescription(
+                                            current.optInt("weather_code",
+                                                    -1));
+                        }
+                    }
+                } catch (Exception ignored) { }
+                if (conn != null) conn.disconnect();
+                final String result = text;
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!result.isEmpty()) {
+                            weatherText = result;
+                            weatherFetchedAt = System.currentTimeMillis();
+                        }
+                        if (weatherView != null) {
+                            weatherView.setText(weatherText);
+                            weatherView.setVisibility(showWeather
+                                    && !weatherText.isEmpty()
+                                            ? View.VISIBLE : View.GONE);
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private String weatherDescription(int code) {
+        switch (code) {
+            case 0: return "clear sky";
+            case 1: return "mainly clear";
+            case 2: return "partly cloudy";
+            case 3: return "overcast";
+            case 45: case 48: return "fog";
+            case 51: case 53: case 55: return "drizzle";
+            case 56: case 57: return "freezing drizzle";
+            case 61: case 63: case 65: return "rain";
+            case 66: case 67: return "freezing rain";
+            case 71: case 73: case 75: case 77: return "snow";
+            case 80: case 81: case 82: return "rain showers";
+            case 85: case 86: return "snow showers";
+            case 95: return "thunderstorm";
+            case 96: case 99: return "thunderstorm with hail";
+            default: return "";
+        }
+    }
+
+    private void openWeather() {
+        if (weatherText.isEmpty()) {
+            if (checkSelfPermission(
+                    Manifest.permission.ACCESS_COARSE_LOCATION)
+                    != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[] {
+                        Manifest.permission.ACCESS_COARSE_LOCATION },
+                        REQ_LOCATION);
+            } else {
+                weatherFetchedAt = 0L;
+                maybeFetchWeather();
+            }
+            return;
+        }
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW,
+                    Uri.parse("https://open-meteo.com/")));
+        } catch (Exception ignored) { }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode,
+            String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions,
+                grantResults);
+        if (requestCode == REQ_CALENDAR) updateCalendarWidget();
+        if (requestCode == REQ_LOCATION) maybeFetchWeather();
+    }
+
+    private List<String> homeAppIds() {
+        String stored = prefs.getString(KEY_HOME_APPS, null);
+        List<String> ids = new ArrayList<String>();
+        if (stored == null) {
+            ids.add(ID_CALLS);
+            ids.add(ID_TASKS);
+            return ids;
+        }
+        if (!stored.isEmpty()) {
+            for (String id : stored.split(",")) {
+                if (!id.trim().isEmpty()) ids.add(id.trim());
+            }
+        }
+        return ids;
+    }
+
+    private void saveHomeAppIds(List<String> ids) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < ids.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(ids.get(i));
+        }
+        prefs.edit().putString(KEY_HOME_APPS, sb.toString()).apply();
+    }
+
+    private String homeAppLabel(String id) {
+        if (ID_CALLS.equals(id)) return "Calls";
+        if (ID_TASKS.equals(id)) return "Tasks";
+        for (AppEntry e : allApps) {
+            if (e.packageName.equals(id)) return e.label;
+        }
+        return null; // uninstalled: skip on home, keep stored id
+    }
+
+    private void refreshHomeApps() {
+        if (homeAppsBox == null) return;
+        homeAppsBox.removeAllViews();
+        for (final String id : homeAppIds()) {
+            final String label = homeAppLabel(id);
+            if (label == null) continue;
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            TextView text = makeText(label, primarySp(), fgColor());
+            text.setSingleLine(true);
+            text.setEllipsize(TextUtils.TruncateAt.END);
+            text.setPadding(dp(8), dp(12), dp(8), dp(12));
+            row.addView(text, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            // Per-app screen-time label (reference: 10sp, padding 2,
+            // marginLeft 2; hidden unless screen time is on and the
+            // app has usage today).
+            if (showScreenTime && !ID_CALLS.equals(id)
+                    && !ID_TASKS.equals(id)) {
+                Long ms = screenTimeByPkg.get(id);
+                if (ms != null && ms.longValue() > 0L
+                        && !"0m".equals(formatScreenTime(ms.longValue()))) {
+                    TextView st = makeText(
+                            formatScreenTime(ms.longValue()),
+                            10f, fgColor());
+                    st.setPadding(dp(2), dp(2), dp(2), dp(2));
+                    LinearLayout.LayoutParams stParams =
+                            new LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT);
+                    stParams.leftMargin = dp(2);
+                    row.addView(st, stParams);
+                }
+            }
+            row.setContentDescription(label);
+            attachFavouriteTouch(row, id);
+            int listW = getResources().getDisplayMetrics().widthPixels
+                    - dp(20);
+            LinearLayout.LayoutParams rowParams =
+                    new LinearLayout.LayoutParams(
+                            Math.round(listW * 0.9f),
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+            rowParams.leftMargin = dp(8);
+            homeAppsBox.addView(row, rowParams);
+        }
+    }
+
+    /**
+     * Favourite row touch: tap opens; long-press starts a drag
+     * (reference DraggableFlatList: active row opacity 0.6,
+     * placeholder gap, drop on the delete component removes it
+     * with a "Removed from favourites" toast, otherwise the new
+     * order is saved). No long-press menu on home.
+     */
+    private void attachFavouriteTouch(final View row, final String id) {
+        row.setOnTouchListener(new View.OnTouchListener() {
+            private float downY;
+            private float downX;
+            private boolean dragging;
+            private int fromIndex;
+            private int targetIndex;
+            private final Runnable startDrag = new Runnable() {
+                @Override
+                public void run() {
+                    dragging = true;
+                    homeDragActive = true;
+                    fromIndex = homeAppsBox.indexOfChild(row);
+                    targetIndex = fromIndex;
+                    row.setAlpha(0.6f);
+                    row.setElevation(dp(4));
+                    row.bringToFront();
+                    if (deleteZoneView != null) {
+                        deleteZoneView.setVisibility(View.VISIBLE);
+                        deleteZoneView.bringToFront();
+                    }
+                    if (row.getParent() != null) {
+                        row.getParent()
+                                .requestDisallowInterceptTouchEvent(true);
+                    }
+                }
+            };
+
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                int action = event.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    downY = event.getRawY();
+                    downX = event.getRawX();
+                    dragging = false;
+                    row.setAlpha(0.2f);
+                    mainHandler.postDelayed(startDrag, 400L);
+                    return true;
+                }
+                if (action == MotionEvent.ACTION_MOVE) {
+                    float dy = event.getRawY() - downY;
+                    float dx = event.getRawX() - downX;
+                    if (!dragging) {
+                        if (Math.abs(dx) > dp(20) || Math.abs(dy) > dp(20)) {
+                            mainHandler.removeCallbacks(startDrag);
+                            row.setAlpha(1f);
+                            return false;
+                        }
+                        return true;
+                    }
+                    row.setTranslationY(dy);
+                    int count = homeAppsBox.getChildCount();
+                    int rowH = Math.max(1, row.getHeight());
+                    int shift = Math.round(dy / (float) rowH);
+                    targetIndex = Math.max(0,
+                            Math.min(count - 1, fromIndex + shift));
+                    for (int i = 0; i < count; i++) {
+                        View child = homeAppsBox.getChildAt(i);
+                        if (child == row) continue;
+                        float ty = 0f;
+                        if (fromIndex < targetIndex
+                                && i > fromIndex && i <= targetIndex) {
+                            ty = -rowH;
+                        } else if (fromIndex > targetIndex
+                                && i < fromIndex && i >= targetIndex) {
+                            ty = rowH;
+                        }
+                        child.setTranslationY(ty);
+                    }
+                    if (deleteZoneView != null
+                            && deleteZoneView.getVisibility()
+                                    == View.VISIBLE) {
+                        int[] pos = new int[2];
+                        deleteZoneView.getLocationOnScreen(pos);
+                        boolean over = event.getRawY()
+                                > pos[1] + deleteZoneView.getHeight() / 2;
+                        deleteZoneView.setScaleX(over ? 1.5f : 1f);
+                        deleteZoneView.setScaleY(over ? 1.5f : 1f);
+                    }
+                    return true;
+                }
+                if (action == MotionEvent.ACTION_UP
+                        || action == MotionEvent.ACTION_CANCEL) {
+                    mainHandler.removeCallbacks(startDrag);
+                    // Regular favourites launch one frame later; keep
+                    // the press fade until then (restored in
+                    // openHomeApp). Calls/Tasks act immediately.
+                    boolean willLaunch = !dragging
+                            && action == MotionEvent.ACTION_UP
+                            && !ID_CALLS.equals(id) && !ID_TASKS.equals(id)
+                            && Math.abs(event.getRawX() - downX) < dp(24)
+                            && Math.abs(event.getRawY() - downY) < dp(24);
+                    if (!willLaunch) row.setAlpha(1f);
+                    if (!dragging) {
+                        if (action == MotionEvent.ACTION_UP
+                                && Math.abs(event.getRawX() - downX) < dp(24)
+                                && Math.abs(event.getRawY() - downY) < dp(24)) {
+                            openHomeApp(id, row);
+                        }
+                        return true;
+                    }
+                    dragging = false;
+                    homeDragActive = false;
+                    row.setElevation(0f);
+                    row.setTranslationY(0f);
+                    for (int i = 0; i < homeAppsBox.getChildCount(); i++) {
+                        homeAppsBox.getChildAt(i).setTranslationY(0f);
+                    }
+                    boolean overDelete = false;
+                    if (deleteZoneView != null
+                            && deleteZoneView.getVisibility() == View.VISIBLE) {
+                        int[] pos = new int[2];
+                        deleteZoneView.getLocationOnScreen(pos);
+                        // Reference: finger Y past delete zone midpoint.
+                        overDelete = event.getRawY()
+                                > pos[1] + deleteZoneView.getHeight() / 2;
+                        deleteZoneView.setScaleX(1f);
+                        deleteZoneView.setScaleY(1f);
+                        deleteZoneView.setVisibility(View.GONE);
+                    }
+                    if (action == MotionEvent.ACTION_CANCEL) {
+                        refreshHomeApps();
+                        return true;
+                    }
+                    List<String> ids = homeAppIds();
+                    // Only rendered rows participate; keep uninstalled
+                    // ids in place by reordering within rendered set.
+                    List<String> rendered = new ArrayList<String>();
+                    for (String rid : ids) {
+                        if (homeAppLabel(rid) != null) rendered.add(rid);
+                    }
+                    if (overDelete) {
+                        ids.remove(id);
+                        saveHomeAppIds(ids);
+                        showToast("Removed from favourites");
+                    } else if (targetIndex != fromIndex
+                            && fromIndex < rendered.size()
+                            && targetIndex < rendered.size()) {
+                        String moved = rendered.remove(fromIndex);
+                        rendered.add(targetIndex, moved);
+                        int r = 0;
+                        for (int i = 0; i < ids.size(); i++) {
+                            if (homeAppLabel(ids.get(i)) != null) {
+                                ids.set(i, rendered.get(r++));
+                            }
+                        }
+                        saveHomeAppIds(ids);
+                    }
+                    refreshHomeApps();
+                    return true;
+                }
+                return false;
+            }
+        });
+    }
+
+    private void openHomeApp(String id, View source) {
+        if (ID_CALLS.equals(id)) {
+            // Reference: Linking.openURL("tel:") = ACTION_VIEW + NEW_TASK.
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW,
+                        Uri.parse("tel:"));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(intent);
+            } catch (Exception e) {
+                showToast("something went wrong");
+            }
+            return;
+        }
+        if (ID_TASKS.equals(id)) {
+            // Reference Tasks is its own internal to-do screen,
+            // not an external tasks app.
+            openTasks();
+            return;
+        }
+        for (AppEntry e : allApps) {
+            if (e.packageName.equals(id)) {
+                // Reference favourite onPress defers openApp by one
+                // animation frame so the press fade renders first.
+                final AppEntry entry = e;
+                final View row = source;
+                if (row != null) {
+                    row.postOnAnimation(new Runnable() {
+                        @Override
+                        public void run() {
+                            launchApp(entry, row);
+                            row.setAlpha(1f);
+                        }
+                    });
+                } else {
+                    launchApp(entry, null);
+                }
+                return;
+            }
+        }
+        showToast("That app is no longer installed");
+        refreshApps(true);
+    }
+
+    // ============================================================ internal Tasks
+    // Reference Tasks screen: header (back + "Tasks" 30sp centred),
+    // input with placeholder "What is your main focus for today?",
+    // submit adds a task, checkbox toggles (line-through), clear
+    // icon deletes, "Clear All" with confirm dialog. Persisted.
+
+    private JSONArray loadTasks() {
+        try {
+            return new JSONArray(prefs.getString(KEY_TASKS, "[]"));
+        } catch (Exception e) {
+            return new JSONArray();
+        }
+    }
+
+    private void saveTasks(JSONArray tasks) {
+        prefs.edit().putString(KEY_TASKS, tasks.toString()).apply();
+    }
+
+    private void openTasks() {
+        tasksOpen = true;
+        tasksOverlay.setVisibility(View.VISIBLE);
+        tasksOverlay.bringToFront();
+        showTasks();
+    }
+
+    private void closeTasks() {
+        tasksOpen = false;
+        if (tasksOverlay != null) tasksOverlay.setVisibility(View.GONE);
+    }
+
+    private void showTasks() {
+        tasksContent.removeAllViews();
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setPadding(0, statusBarHeightPx(), 0, navBarHeightPx());
+        tasksContent.addView(column, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        FrameLayout header = new FrameLayout(this);
+        header.setPadding(dp(10), dp(10), dp(10), dp(10));
+        TextView title = makeText("Tasks", 30f, fgColor());
+        title.setGravity(Gravity.CENTER);
+        FrameLayout.LayoutParams titleParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        titleParams.setMargins(dp(10), dp(10), dp(10), dp(10));
+        header.addView(title, titleParams);
+        TextView back = makeText("\u2190", 30f, fgColor());
+        back.setContentDescription("Back");
+        attachPressFade(back);
+        back.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { closeTasks(); }
+        });
+        FrameLayout.LayoutParams backParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        backParams.gravity = Gravity.LEFT | Gravity.CENTER_VERTICAL;
+        backParams.leftMargin = dp(10);
+        header.addView(back, backParams);
+        column.addView(header, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(30), dp(30), dp(30), dp(30));
+        LinearLayout.LayoutParams bodyParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0);
+        bodyParams.weight = 1f;
+        column.addView(body, bodyParams);
+
+        final EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setHint("What is your main focus for today?");
+        input.setHintTextColor(mutedColor());
+        input.setTextColor(fgColor());
+        input.setTextSize(TypedValue.COMPLEX_UNIT_SP, primarySp());
+        input.setTypeface(typeface());
+        input.setBackgroundTintList(ColorStateList.valueOf(fgColor()));
+        input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
+        body.addView(input, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        input.setOnEditorActionListener(
+                new TextView.OnEditorActionListener() {
+                    @Override
+                    public boolean onEditorAction(TextView v, int actionId,
+                            android.view.KeyEvent event) {
+                        String name = input.getText() == null ? ""
+                                : input.getText().toString();
+                        {
+                            try {
+                                JSONArray tasks = loadTasks();
+                                JSONObject task = new JSONObject();
+                                task.put("id", System.currentTimeMillis());
+                                task.put("checked", false);
+                                task.put("name", name);
+                                task.put("description", "");
+                                tasks.put(task);
+                                saveTasks(tasks);
+                            } catch (Exception ignored) { }
+                        }
+                        input.setText("");
+                        showTasks();
+                        return true;
+                    }
+                });
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(list, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0);
+        scrollParams.weight = 1f;
+        body.addView(scroll, scrollParams);
+
+        final JSONArray tasks = loadTasks();
+        for (int i = 0; i < tasks.length(); i++) {
+            final int index = i;
+            JSONObject task = tasks.optJSONObject(i);
+            if (task == null) continue;
+            final boolean checked = task.optBoolean("checked", false);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(10), dp(10), dp(10), dp(10));
+            CheckBox box = new CheckBox(this);
+            box.setChecked(checked);
+            box.setButtonTintList(ColorStateList.valueOf(fgColor()));
+            box.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    try {
+                        JSONArray t = loadTasks();
+                        JSONObject item = t.optJSONObject(index);
+                        if (item != null) {
+                            item.put("checked",
+                                    !item.optBoolean("checked", false));
+                            saveTasks(t);
+                        }
+                    } catch (Exception ignored) { }
+                    showTasks();
+                }
+            });
+            row.addView(box, wrap());
+            TextView name = makeText(task.optString("name", ""),
+                    primarySp(), fgColor());
+            name.setPadding(dp(8), dp(8), dp(8), dp(8));
+            if (checked) {
+                name.setPaintFlags(name.getPaintFlags()
+                        | Paint.STRIKE_THRU_TEXT_FLAG);
+            }
+            LinearLayout.LayoutParams nameParams = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT);
+            nameParams.weight = 1f;
+            nameParams.leftMargin = dp(10);
+            row.addView(name, nameParams);
+            TextView clear = makeText("\u2715", primarySp(), fgColor());
+            clear.setPadding(dp(10), dp(5), dp(10), dp(5));
+            clear.setContentDescription("Delete task");
+            attachPressFade(clear);
+            clear.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    JSONArray t = loadTasks();
+                    JSONArray kept = new JSONArray();
+                    for (int j = 0; j < t.length(); j++) {
+                        if (j != index) kept.put(t.optJSONObject(j));
+                    }
+                    saveTasks(kept);
+                    showTasks();
+                }
+            });
+            row.addView(clear, wrap());
+            LinearLayout.LayoutParams taskRowParams =
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+            taskRowParams.setMargins(dp(10), dp(10), dp(10), dp(10));
+            list.addView(row, taskRowParams);
+        }
+
+        TextView clearAll = makeText("Clear All", primarySp(), fgColor());
+        clearAll.setPadding(dp(5), dp(5), dp(5), dp(5));
+        attachPressFade(clearAll);
+        clearAll.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("Confirm clear")
+                        .setMessage("Are you sure you want to clear "
+                                + "all items?")
+                        .setNegativeButton("Cancel", null)
+                        .setPositiveButton("Yes",
+                                new DialogInterface.OnClickListener() {
+                                    @Override
+                                    public void onClick(DialogInterface d,
+                                            int w) {
+                                        saveTasks(new JSONArray());
+                                        showTasks();
+                                    }
+                                })
+                        .show();
+            }
+        });
+        body.addView(clearAll, wrap());
+    }
+
+    private void openClockApp() {
+        try {
+            Intent intent = new Intent(AlarmClock.ACTION_SHOW_ALARMS);
+            startActivity(intent);
+            return;
+        } catch (Exception ignored) { }
+        for (AppEntry e : allApps) {
+            if ("Clock".equalsIgnoreCase(e.label)) {
+                launchApp(e, timeView);
+                return;
+            }
+        }
+        showToast("Clock app not found");
+    }
+
+    private void openCalendarApp() {
+        try {
+            // Reference: Linking.openURL(
+            // "content://com.android.calendar/time/").
+            Intent intent = new Intent(Intent.ACTION_VIEW,
+                    Uri.parse("content://com.android.calendar/time/"));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+            return;
+        } catch (Exception ignored) { }
+        for (AppEntry e : allApps) {
+            if ("Calendar".equalsIgnoreCase(e.label)) {
+                launchApp(e, dateView);
+                return;
+            }
+        }
+        showToast("Calendar app not found");
+    }
+
+    private void refreshApps(final boolean force) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final List<AppEntry> loaded = loadLaunchableApps();
+                StringBuilder sig = new StringBuilder();
+                for (AppEntry e : loaded) {
+                    sig.append(e.packageName).append('|')
+                            .append(e.label).append(';');
+                }
+                final String signature = sig.toString();
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!force && signature.equals(appsSignature)) return;
+                        appsSignature = signature;
+                        allApps.clear();
+                        allApps.addAll(loaded);
+                        refreshVisibleApps();
+                        refreshHomeApps();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private List<AppEntry> loadLaunchableApps() {
+        PackageManager pm = getPackageManager();
+        Intent intent = new Intent(Intent.ACTION_MAIN);
+        intent.addCategory(Intent.CATEGORY_LAUNCHER);
+        List<ResolveInfo> resolved = pm.queryIntentActivities(intent, 0);
+        Map<String, AppEntry> byPackage = new HashMap<String, AppEntry>();
+        for (ResolveInfo info : resolved) {
+            if (info.activityInfo == null) continue;
+            String pkg = info.activityInfo.packageName;
+            if (pkg == null || pkg.equals(getPackageName())) continue;
+            if (byPackage.containsKey(pkg)) continue;
+            AppEntry entry = new AppEntry();
+            entry.packageName = pkg;
+            entry.component = new ComponentName(pkg, info.activityInfo.name);
+            CharSequence label = info.loadLabel(pm);
+            if (label == null || label.toString().trim().isEmpty()) {
+                label = pkg;
+            }
+            entry.originalLabel = label.toString().trim();
+            entry.label = displayLabel(pkg, entry.originalLabel);
+            entry.systemApp = isSystemApp(pm, pkg);
+            byPackage.put(pkg, entry);
+        }
+        List<AppEntry> apps = new ArrayList<AppEntry>(byPackage.values());
+        Collections.sort(apps, new Comparator<AppEntry>() {
+            @Override
+            public int compare(AppEntry a, AppEntry b) {
+                int c = String.CASE_INSENSITIVE_ORDER.compare(a.label, b.label);
+                if (c != 0) return c;
+                return a.packageName.compareTo(b.packageName);
+            }
+        });
+        return apps;
+    }
+
+    private boolean isSystemApp(PackageManager pm, String pkg) {
+        try {
+            ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
+            return (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // ============================================================ launching
+
+    private void launchApp(final AppEntry entry, View sourceRow) {
+        if (entry == null) return;
+        boolean started = startAppActivity(entry);
+        if (!started) {
+            showToast("something went wrong");
+            if (entry.user != null && privateOpen) refreshPrivateSpace();
+        }
+    }
+
+    /**
+     * Reference InstalledApps.openApp: LauncherApps.startMainActivity
+     * with a fixed source rect Rect(50, 50, 150, 150) px and a null
+     * options bundle — no scale-up/custom animation, so the system
+     * default open/close transition runs from that fixed rect.
+     * Failure shows a "something went wrong" toast, no fallback.
+     */
+    private boolean startAppActivity(AppEntry entry) {
+        try {
+            LauncherApps launcherApps = (LauncherApps)
+                    getSystemService(Context.LAUNCHER_APPS_SERVICE);
+            if (launcherApps == null) return false;
+            UserHandle user = entry.user != null
+                    ? entry.user : Process.myUserHandle();
+            launcherApps.startMainActivity(entry.component, user,
+                    new Rect(50, 50, 150, 150), null);
+            return true;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    /** Reference app-list press: dismiss keyboard, clear search. */
+    private void clearSearchAndKeyboard() {
+        try {
+            InputMethodManager imm = (InputMethodManager)
+                    getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null && getCurrentFocus() != null) {
+                imm.hideSoftInputFromWindow(
+                        getCurrentFocus().getWindowToken(), 0);
+            }
+        } catch (Exception ignored) { }
+        if (!searchQuery.isEmpty()) {
+            searchQuery = "";
+            if (searchView != null) searchView.setText("");
+            refreshVisibleApps();
+        }
+    }
+
+    private void showToast(String message) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+    }
+
+    // ============================================================ menus
+
+    private interface MenuAction { void run(); }
+
+    private static class MenuItem {
+        final String label;
+        final boolean muted;
+        final MenuAction action;
+        MenuItem(String label, boolean muted, MenuAction action) {
+            this.label = label;
+            this.muted = muted;
+            this.action = action;
+        }
+    }
+
+    /**
+     * Long-press menu as a centred modal card (reference: fade,
+     * backdrop dismiss, card radius 15 padding 20, themed button
+     * background, uppercase underlined title, items at scaled
+     * primary size weight 200 padding 8).
+     */
+    private LinearLayout menuCard() {
+        menuOverlay.removeAllViews();
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(20), dp(20), dp(20), dp(20));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(15));
+        bg.setColor(buttonColor());
+        card.setBackground(bg);
+        card.setElevation(dp(3));
+        card.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { }
+        });
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.gravity = Gravity.CENTER;
+        params.leftMargin = dp(24);
+        params.rightMargin = dp(24);
+        menuOverlay.addView(card, params);
+        return card;
+    }
+
+    private TextView menuText(String text, boolean underline) {
+        TextView tv = makeText(text, primarySp(), fgColor());
+        tv.setTypeface(typefaceLight());
+        tv.setPadding(dp(8), dp(8), dp(8), dp(8));
+        if (underline) {
+            tv.setPaintFlags(tv.getPaintFlags()
+                    | android.graphics.Paint.UNDERLINE_TEXT_FLAG);
+        }
+        return tv;
+    }
+
+    private void presentMenu() {
+        menuOpen = true;
+        menuOverlay.setAlpha(0f);
+        menuOverlay.setVisibility(View.VISIBLE);
+        menuOverlay.bringToFront();
+        menuOverlay.animate().alpha(1f).setDuration(200L).start();
+    }
+
+    private void showMenu(String title, List<MenuItem> items) {
+        LinearLayout card = menuCard();
+        TextView titleView = menuText(
+                title.toUpperCase(Locale.ENGLISH), true);
+        titleView.setSingleLine(true);
+        titleView.setEllipsize(TextUtils.TruncateAt.END);
+        card.addView(titleView, wrap());
+        for (final MenuItem item : items) {
+            TextView row = menuText(item.label, false);
+            attachPressFade(row);
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    closeMenu();
+                    item.action.run();
+                }
+            });
+            card.addView(row, wrap());
+        }
+        presentMenu();
+    }
+
+    private void closeMenu() {
+        menuOpen = false;
+        if (menuOverlay != null) menuOverlay.setVisibility(View.GONE);
+    }
+
+    private void showAppMenu(final AppEntry entry) {
+        final boolean onHome = homeAppIds().contains(entry.packageName);
+        List<MenuItem> items = new ArrayList<MenuItem>();
+        items.add(new MenuItem(onHome ? "Remove from favourites" : "Add to favourites",
+                false, new MenuAction() {
+                    @Override
+                    public void run() {
+                        List<String> ids = homeAppIds();
+                        if (onHome) ids.remove(entry.packageName);
+                        else if (!ids.contains(entry.packageName)) {
+                            ids.add(entry.packageName);
+                        }
+                        saveHomeAppIds(ids);
+                        refreshHomeApps();
+                        showToast(onHome
+                                ? entry.label + " removed from Home"
+                                : entry.label + " added to Home");
+                    }
+                }));
+        items.add(new MenuItem("Hide App", false, new MenuAction() {
+            @Override
+            public void run() {
+                List<String> hidden = hiddenAppIds();
+                if (!hidden.contains(entry.packageName)) {
+                    hidden.add(entry.packageName);
+                    saveHiddenAppIds(hidden);
+                }
+                refreshVisibleApps();
+                showToast(entry.label + " hidden");
+            }
+        }));
+        items.add(new MenuItem("Rename App", false, new MenuAction() {
+            @Override
+            public void run() { renameApp(entry); }
+        }));
+        items.add(new MenuItem("App Info", false, new MenuAction() {
+            @Override
+            public void run() { openAppInfo(entry); }
+        }));
+        if (!entry.systemApp) {
+            items.add(new MenuItem("Uninstall", false, new MenuAction() {
+                @Override
+                public void run() { uninstallApp(entry); }
+            }));
+        }
+        showMenu(entry.label, items);
+    }
+
+    private void renameApp(final AppEntry entry) {
+        LinearLayout card = menuCard();
+        card.addView(menuText("RENAME APP", true), wrap());
+        final EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setInputType(InputType.TYPE_CLASS_TEXT);
+        input.setText(entry.label);
+        input.setSelection(entry.label.length());
+        input.setTextColor(fgColor());
+        input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        input.setTypeface(typeface());
+        input.setBackgroundTintList(ColorStateList.valueOf(fgColor()));
+        input.setPadding(dp(10), dp(10), dp(10), dp(10));
+        LinearLayout.LayoutParams inputParams = new LinearLayout.LayoutParams(
+                dp(260), ViewGroup.LayoutParams.WRAP_CONTENT);
+        inputParams.setMargins(dp(10), dp(10), dp(10), dp(10));
+        card.addView(input, inputParams);
+        TextView ok = menuText("OK", false);
+        attachPressFade(ok);
+        ok.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String name = input.getText() == null ? ""
+                        : input.getText().toString().trim();
+                try {
+                    JSONObject map = renames();
+                    if (name.isEmpty()
+                            || name.equals(entry.originalLabel)) {
+                        map.remove(entry.packageName);
+                    } else {
+                        map.put(entry.packageName, name);
+                    }
+                    prefs.edit().putString(KEY_RENAMES,
+                            map.toString()).apply();
+                } catch (Exception ignored) { }
+                closeMenu();
+                refreshApps(true);
+            }
+        });
+        LinearLayout.LayoutParams okParams = wrap();
+        okParams.leftMargin = dp(5);
+        card.addView(ok, okParams);
+        presentMenu();
+        input.requestFocus();
+    }
+
+    private void openAppInfo(AppEntry entry) {
+        try {
+            LauncherApps launcherApps = (LauncherApps)
+                    getSystemService(Context.LAUNCHER_APPS_SERVICE);
+            if (launcherApps != null) {
+                UserHandle user = entry.user != null
+                        ? entry.user : Process.myUserHandle();
+                launcherApps.startAppDetailsActivity(entry.component,
+                        user, null, null);
+                return;
+            }
+        } catch (Throwable ignored) { }
+        try {
+            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            intent.setData(Uri.parse("package:" + entry.packageName));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (Exception e) {
+            showToast("Couldn't open App Info");
+        }
+    }
+
+    private void uninstallApp(AppEntry entry) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_UNINSTALL_PACKAGE);
+            intent.setData(Uri.parse("package:" + entry.packageName));
+            intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            intent.putExtra(Intent.EXTRA_RETURN_RESULT, true);
+            startActivity(intent);
+        } catch (Exception e) {
+            showToast("something went wrong");
+        }
+    }
+
+    // ============================================================ settings
+
+    private void openSettings() {
+        settingsStack.clear();
+        settingsStack.add("main");
+        settingsOpen = true;
+        settingsOverlay.setVisibility(View.VISIBLE);
+        settingsOverlay.bringToFront();
+        showSettingsPage("main", false);
+    }
+
+    private void closeSettings() {
+        settingsOpen = false;
+        settingsStack.clear();
+        if (settingsOverlay != null) settingsOverlay.setVisibility(View.GONE);
+    }
+
+    private void settingsBack() {
+        if (settingsStack.size() > 1) {
+            settingsStack.remove(settingsStack.size() - 1);
+            showSettingsPage(settingsStack.get(settingsStack.size() - 1), false);
+        } else {
+            closeSettings();
+        }
+    }
+
+    private void pushSettings(String pageId) {
+        settingsStack.add(pageId);
+        showSettingsPage(pageId, false);
+    }
+
+    /**
+     * Settings header (reference): root paddingTop = status-bar
+     * height, header row padding 10, back icon 30 at left 10,
+     * title 30sp margin 10 centred, spacer marginTop 20.
+     * The extra 11dp top offset calibrates the title glyph to
+     * Zannan's screenshot (title top ~88dp); see report.
+     */
+    private LinearLayout settingsColumn(String title,
+                                        View.OnClickListener backAction) {
+        settingsContent.removeAllViews();
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setPadding(0, statusBarHeightPx() + dp(11), 0, 0);
+        settingsContent.addView(column, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        FrameLayout header = new FrameLayout(this);
+        header.setPadding(dp(10), dp(10), dp(10), dp(10));
+        TextView titleView = makeText(title, 30f, fgColor());
+        titleView.setGravity(Gravity.CENTER);
+        titleView.setSingleLine(true);
+        titleView.setEllipsize(TextUtils.TruncateAt.END);
+        FrameLayout.LayoutParams titleParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        titleParams.setMargins(dp(10), dp(10), dp(10), dp(10));
+        header.addView(titleView, titleParams);
+        TextView back = makeText("\u2190", 30f, fgColor());
+        back.setContentDescription("Back");
+        attachPressFade(back);
+        back.setOnClickListener(backAction);
+        FrameLayout.LayoutParams backParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        backParams.gravity = Gravity.LEFT | Gravity.CENTER_VERTICAL;
+        backParams.leftMargin = dp(10);
+        header.addView(back, backParams);
+        column.addView(header, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        View spacer = new View(this);
+        LinearLayout.LayoutParams spacerParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(20));
+        column.addView(spacer, spacerParams);
+        return column;
+    }
+
+    /** Scrollable settings body: marginTop 30, marginBottom 10. */
+    private LinearLayout settingsScrollBody(LinearLayout column,
+                                            boolean flexEnd) {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        scroll.setFillViewport(true);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        if (flexEnd) body.setGravity(Gravity.BOTTOM);
+        scroll.addView(body, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0);
+        scrollParams.weight = 1f;
+        scrollParams.topMargin = dp(30);
+        scrollParams.bottomMargin = dp(10);
+        column.addView(scroll, scrollParams);
+        return body;
+    }
+
+    /** Sub-page shell (Home Apps / Hidden Apps / About). */
+    private LinearLayout settingsShell(String title, float unused) {
+        LinearLayout column = settingsColumn(title,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) { settingsBack(); }
+                });
+        LinearLayout body = settingsScrollBody(column, false);
+        View navSpacer = new View(this);
+        column.addView(navSpacer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, navBarHeightPx() + dp(9)));
+        return body;
+    }
+
+    /** Main settings item: margin 8, padding 8, scaled primary. */
+    private TextView mainSettingsItem(LinearLayout body, String label,
+                                      View.OnClickListener listener) {
+        TextView row = makeText(label, primarySp(), fgColor());
+        row.setSingleLine(true);
+        row.setEllipsize(TextUtils.TruncateAt.END);
+        row.setPadding(dp(8), dp(8), dp(8), dp(8));
+        attachPressFade(row);
+        row.setContentDescription(label);
+        if (listener != null) row.setOnClickListener(listener);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.setMargins(dp(18), dp(8), dp(8), dp(8));
+        body.addView(row, params);
+        return row;
+    }
+
+    /** Sub-option: 14sp weight 200, padding 8, container marginLeft 15. */
+    private TextView secondaryRow(LinearLayout body, String label,
+                                  boolean selected,
+                                  View.OnClickListener listener) {
+        TextView row = makeText(selected ? label + "  \u2022" : label,
+                14f, fgColor());
+        row.setTypeface(typefaceLight());
+        row.setSingleLine(true);
+        row.setEllipsize(TextUtils.TruncateAt.END);
+        row.setPadding(dp(8), dp(8), dp(8), dp(8));
+        attachPressFade(row);
+        row.setContentDescription(label);
+        if (listener != null) row.setOnClickListener(listener);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.leftMargin = dp(25);
+        params.rightMargin = dp(8);
+        body.addView(row, params);
+        return row;
+    }
+
+    /** App-style row for Home Apps / Hidden Apps sub-pages. */
+    private TextView settingsRow(LinearLayout body, String label,
+                                 int heightDp, boolean selected,
+                                 View.OnClickListener listener) {
+        TextView row = makeText(selected ? label + "  \u2022" : label,
+                primarySp(), fgColor());
+        row.setSingleLine(true);
+        row.setEllipsize(TextUtils.TruncateAt.END);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(43), 0, dp(24), 0);
+        attachPressFade(row);
+        row.setContentDescription(label);
+        if (listener != null) row.setOnClickListener(listener);
+        body.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(heightDp)));
+        return row;
+    }
+
+    private void settingsMessage(LinearLayout body, String text) {
+        TextView tv = makeText(text, 14f, mutedColor());
+        tv.setTypeface(typefaceLight());
+        tv.setPadding(dp(33), dp(8), dp(32), dp(8));
+        body.addView(tv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private void showSettingsMain() {
+        LinearLayout column = settingsColumn("Settings",
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) { settingsBack(); }
+                });
+        LinearLayout body = settingsScrollBody(column, true);
+        String[] labels = {
+                "Launcher Preferences", "Change Theme", "Icon Packs",
+                "Choose Font", "Font Size", "More", "Upgrade to Pro"
+        };
+        final String[] sections = {
+                "prefs", "theme", "icons", "font", "fontsize",
+                "more", "pro"
+        };
+        for (int i = 0; i < labels.length; i++) {
+            final String section = sections[i];
+            mainSettingsItem(body, labels[i], new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    expandedSection = section.equals(expandedSection)
+                            ? "" : section;
+                    showSettingsMain();
+                }
+            });
+            if (section.equals(expandedSection)) {
+                addSectionOptions(body, section);
+            }
+        }
+        // Feedback is pinned below the scroll area, then nav spacer.
+        LinearLayout feedbackBox = new LinearLayout(this);
+        feedbackBox.setOrientation(LinearLayout.VERTICAL);
+        mainSettingsItem(feedbackBox, "Feedback",
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) { sendFeedback(); }
+                });
+        column.addView(feedbackBox, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        View navSpacer = new View(this);
+        column.addView(navSpacer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, navBarHeightPx() + dp(9)));
+    }
+
+    private void addSectionOptions(LinearLayout body, String section) {
+        if ("prefs".equals(section)) {
+            secondaryRow(body, "Manage Favourites", false,
+                    new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            pushSettings("homeapps");
+                        }
+                    });
+            secondaryRow(body, "Manage Hidden Apps", false,
+                    new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            pushSettings("hiddenapps");
+                        }
+                    });
+            secondaryRow(body,
+                    isDefaultHome() ? "Default Launcher  \u2022"
+                            : "Set as Default Launcher",
+                    false, new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            requestDefaultHome();
+                        }
+                    });
+            addToggleRow(body, showClock, "Clock", new ToggleAction() {
+                @Override public void run(boolean on) {
+                    showClock = on;
+                    prefs.edit().putBoolean(KEY_SHOW_CLOCK, on).apply();
+                    if (timeView != null) {
+                        timeView.setVisibility(on ? View.VISIBLE : View.GONE);
+                    }
+                }
+            });
+            addToggleRow(body, showDate, "Date", new ToggleAction() {
+                @Override public void run(boolean on) {
+                    showDate = on;
+                    prefs.edit().putBoolean(KEY_SHOW_DATE, on).apply();
+                    if (dateView != null) {
+                        dateView.setVisibility(on ? View.VISIBLE : View.GONE);
+                    }
+                }
+            });
+            addToggleRow(body, showBattery, "Battery Level",
+                    new ToggleAction() {
+                @Override public void run(boolean on) {
+                    showBattery = on;
+                    prefs.edit().putBoolean(KEY_SHOW_BATTERY, on).apply();
+                    if (batteryView != null) {
+                        batteryView.setVisibility(
+                                on ? View.VISIBLE : View.GONE);
+                    }
+                }
+            });
+            addToggleRow(body, homeAppIds().contains(ID_CALLS),
+                    "Default Calls", new ToggleAction() {
+                @Override public void run(boolean on) {
+                    setHomeAppPresent(ID_CALLS, on);
+                }
+            });
+            addToggleRow(body, homeAppIds().contains(ID_TASKS),
+                    "Default Tasks", new ToggleAction() {
+                @Override public void run(boolean on) {
+                    setHomeAppPresent(ID_TASKS, on);
+                }
+            });
+            addToggleRow(body, showSettingsButton, "Settings Button",
+                    new ToggleAction() {
+                @Override public void run(boolean on) {
+                    showSettingsButton = on;
+                    prefs.edit().putBoolean(
+                            KEY_SHOW_SETTINGS_BUTTON, on).apply();
+                    postRebuild();
+                }
+            });
+            addToggleRow(body, showAlphabet, "Alphabet Scroll",
+                    new ToggleAction() {
+                @Override public void run(boolean on) {
+                    showAlphabet = on;
+                    prefs.edit().putBoolean(KEY_SHOW_ALPHABET, on).apply();
+                    postRebuild();
+                }
+            });
+            addToggleRow(body, showSearchBar, "Search Bar",
+                    new ToggleAction() {
+                @Override public void run(boolean on) {
+                    showSearchBar = on;
+                    prefs.edit().putBoolean(KEY_SHOW_SEARCH, on).apply();
+                    if (!on) searchQuery = "";
+                    postRebuild();
+                }
+            });
+            addToggleRow(body, showDayProgress, "Day in % Widget",
+                    new ToggleAction() {
+                @Override public void run(boolean on) {
+                    showDayProgress = on;
+                    prefs.edit().putBoolean(KEY_SHOW_DAY_PROGRESS, on).apply();
+                    updateDayYearProgress();
+                }
+            });
+            addToggleRow(body, showYearProgress, "Year in % Widget",
+                    new ToggleAction() {
+                @Override public void run(boolean on) {
+                    showYearProgress = on;
+                    prefs.edit().putBoolean(KEY_SHOW_YEAR_PROGRESS, on).apply();
+                    updateDayYearProgress();
+                }
+            });
+            addToggleRow(body, showCalendarWidget, "Calendar",
+                    new ToggleAction() {
+                @Override public void run(boolean on) {
+                    showCalendarWidget = on;
+                    prefs.edit().putBoolean(KEY_SHOW_CALENDAR, on).apply();
+                    if (on && checkSelfPermission(
+                            Manifest.permission.READ_CALENDAR)
+                            != PackageManager.PERMISSION_GRANTED) {
+                        requestPermissions(new String[] {
+                                Manifest.permission.READ_CALENDAR },
+                                REQ_CALENDAR);
+                    }
+                    updateCalendarWidget();
+                }
+            });
+            addToggleRow(body, showWeather, "Weather",
+                    new ToggleAction() {
+                @Override public void run(boolean on) {
+                    showWeather = on;
+                    prefs.edit().putBoolean(KEY_SHOW_WEATHER, on).apply();
+                    if (on && checkSelfPermission(
+                            Manifest.permission.ACCESS_COARSE_LOCATION)
+                            != PackageManager.PERMISSION_GRANTED) {
+                        requestPermissions(new String[] {
+                                Manifest.permission.ACCESS_COARSE_LOCATION },
+                                REQ_LOCATION);
+                    }
+                    weatherFetchedAt = 0L;
+                    maybeFetchWeather();
+                }
+            });
+            secondaryRow(body,
+                    "Change Weather Unit to "
+                            + (weatherCelsius ? "Fahrenheit" : "Celsius"),
+                    false, new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            weatherCelsius = !weatherCelsius;
+                            prefs.edit().putBoolean(KEY_WEATHER_CELSIUS,
+                                    weatherCelsius).apply();
+                            weatherFetchedAt = 0L;
+                            weatherText = "";
+                            maybeFetchWeather();
+                            showSettingsMain();
+                        }
+                    });
+            secondaryRow(body,
+                    time24h ? "Change to 12H Time Format"
+                            : "Change to 24H Time Format",
+                    false, new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            time24h = !time24h;
+                            prefs.edit().putBoolean(KEY_TIME_24H, time24h)
+                                    .apply();
+                            updateClock();
+                            showSettingsMain();
+                        }
+                    });
+            addToggleRow(body, showScreenTime, "Screen Time",
+                    new ToggleAction() {
+                @Override public void run(boolean on) {
+                    showScreenTime = on;
+                    prefs.edit().putBoolean(KEY_SHOW_SCREEN_TIME, on).apply();
+                    if (on) {
+                        UsageStatsManager manager = (UsageStatsManager)
+                                getSystemService(
+                                        Context.USAGE_STATS_SERVICE);
+                        long nowMs = System.currentTimeMillis();
+                        List<UsageStats> stats = manager == null ? null
+                                : manager.queryUsageStats(
+                                        UsageStatsManager.INTERVAL_DAILY,
+                                        nowMs - 86400000L, nowMs);
+                        if (stats == null || stats.isEmpty()) {
+                            try {
+                                startActivity(new Intent(Settings
+                                        .ACTION_USAGE_ACCESS_SETTINGS));
+                            } catch (Exception ignored) { }
+                        }
+                    }
+                    updateScreenTime();
+                    refreshHomeApps();
+                }
+            });
+            addToggleRow(body, doubleTapLock, "Double Tap To Lock",
+                    new ToggleAction() {
+                @Override public void run(boolean on) {
+                    doubleTapLock = on;
+                    prefs.edit().putBoolean(KEY_DOUBLE_TAP_LOCK, on).apply();
+                }
+            });
+            addToggleRow(body, notifGesture,
+                    "Swipe Down To Show Notifications",
+                    new ToggleAction() {
+                @Override public void run(boolean on) {
+                    notifGesture = on;
+                    prefs.edit().putBoolean(KEY_NOTIF_GESTURE, on).apply();
+                }
+            });
+            addToggleRow(body, showStatusBar, "Status Bar",
+                    new ToggleAction() {
+                @Override public void run(boolean on) {
+                    showStatusBar = on;
+                    prefs.edit().putBoolean(KEY_SHOW_STATUS_BAR, on).apply();
+                    applySystemBars();
+                }
+            });
+        } else if ("theme".equals(section)) {
+            for (final String[] theme : THEMES) {
+                secondaryRow(body, theme[1],
+                        theme[0].equals(themeChoice),
+                        new View.OnClickListener() {
+                            @Override
+                            public void onClick(View v) {
+                                themeChoice = theme[0];
+                                prefs.edit().putString(KEY_THEME,
+                                        themeChoice).apply();
+                                postRebuild();
+                            }
+                        });
+            }
+        } else if ("icons".equals(section)) {
+            settingsMessage(body,
+                    "TakeBack is text-only by design. There are no icons "
+                            + "on the home screen or in the app list, so no "
+                            + "icon packs are needed.");
+        } else if ("font".equals(section)) {
+            String[][] options = {
+                    {"roboto", "Roboto (default)"},
+                    {"iawriterquattro", "iAWriter Quattro"},
+                    {"quicksand", "Quicksand"},
+                    {"opensans", "Open Sans"},
+                    {"menlo", "Menlo"},
+                    {"nunito", "Nunito Regular"},
+                    {"iawritermono", "iAWriter Mono"},
+                    {"ubuntu", "Ubuntu Regular"},
+                    {"opensanslight", "Open Sans L"},
+                    {"nunitolight", "Nunito Light"}
+            };
+            for (final String[] option : options) {
+                secondaryRow(body, option[1],
+                        option[0].equals(fontChoice),
+                        new View.OnClickListener() {
+                            @Override
+                            public void onClick(View v) {
+                                fontChoice = option[0];
+                                prefs.edit().putString(KEY_FONT,
+                                        fontChoice).apply();
+                                postRebuild();
+                            }
+                        });
+            }
+            settingsMessage(body,
+                    "Fonts use the closest built-in Android typeface; "
+                            + "no font files are bundled.");
+        } else if ("fontsize".equals(section)) {
+            String[][] options = {
+                    {"small", "Small"}, {"medium", "Medium"},
+                    {"large", "Large"}
+            };
+            for (final String[] option : options) {
+                secondaryRow(body, option[1],
+                        option[0].equals(fontSizeChoice),
+                        new View.OnClickListener() {
+                            @Override
+                            public void onClick(View v) {
+                                fontSizeChoice = option[0];
+                                prefs.edit().putString(KEY_FONT_SIZE,
+                                        fontSizeChoice).apply();
+                                postRebuild();
+                            }
+                        });
+            }
+        } else if ("more".equals(section)) {
+            secondaryRow(body, "About", false, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) { pushSettings("about"); }
+            });
+            secondaryRow(body,
+                    isDefaultHome() ? "Default Launcher  \u2022"
+                            : "Set as Default Launcher",
+                    false, new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            requestDefaultHome();
+                        }
+                    });
+            secondaryRow(body, "Private Space", false,
+                    new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) { openPrivateSpace(); }
+                    });
+        } else if ("pro".equals(section)) {
+            settingsMessage(body,
+                    "Everything in TakeBack is free. There is no Pro "
+                            + "version and nothing to upgrade.");
+        }
+    }
+
+    private void showSettingsPage(String pageId, boolean unused) {
+        if ("main".equals(pageId) || "prefs".equals(pageId)
+                || "theme".equals(pageId) || "icons".equals(pageId)
+                || "font".equals(pageId) || "fontsize".equals(pageId)
+                || "more".equals(pageId) || "pro".equals(pageId)) {
+            if (!"main".equals(pageId)) expandedSection = pageId;
+            showSettingsMain();
+        } else if ("hiddenapps".equals(pageId)) {
+            LinearLayout body = settingsShell("Hidden Apps", 0f);
+            List<String> hidden = hiddenAppIds();
+            if (hidden.isEmpty()) {
+                settingsMessage(body,
+                        "No hidden apps. Long-press an app in the list "
+                                + "and choose Hide App.");
+            }
+            for (final AppEntry e : allApps) {
+                if (!hidden.contains(e.packageName)) continue;
+                settingsRow(body, e.label,
+                        Math.round(primarySp() + 30f), false,
+                        new View.OnClickListener() {
+                            @Override
+                            public void onClick(View v) {
+                                List<String> ids = hiddenAppIds();
+                                ids.remove(e.packageName);
+                                saveHiddenAppIds(ids);
+                                refreshVisibleApps();
+                                showSettingsPage("hiddenapps", false);
+                            }
+                        });
+            }
+            settingsMessage(body, "Tap a hidden app to unhide it.");
+        } else if ("homeapps".equals(pageId)) {
+            LinearLayout body = settingsShell("Home Apps", 0f);
+            settingsMessage(body,
+                    "Tap to add or remove. Home order follows the order "
+                            + "you select in.");
+            final List<String> ids = homeAppIds();
+            addHomeToggleRow(body, ID_CALLS, "Calls", ids);
+            addHomeToggleRow(body, ID_TASKS, "Tasks", ids);
+            for (AppEntry e : allApps) {
+                addHomeToggleRow(body, e.packageName, e.label, ids);
+            }
+        } else if ("about".equals(pageId)) {
+            LinearLayout body = settingsShell("About", 0f);
+            settingsMessage(body,
+                    "TakeBack\nVersion 1.4.1\n\nA minimalist text-only "
+                            + "launcher. Swipe left for all apps, swipe "
+                            + "right to come home. Long-press the home "
+                            + "screen for Settings.");
+        }
+    }
+
+    private void addHomeToggleRow(LinearLayout body, final String id,
+                                  String label, List<String> ids) {
+        final boolean selected = ids.contains(id);
+        settingsRow(body, label, Math.round(primarySp() + 30f), selected,
+                new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                List<String> current = homeAppIds();
+                if (current.contains(id)) current.remove(id);
+                else current.add(id);
+                saveHomeAppIds(current);
+                refreshHomeApps();
+                showSettingsPage("homeapps", false);
+            }
+        });
+    }
+
+    private interface ToggleAction { void run(boolean on); }
+
+    /** Reference-style toggle row: "Show X" / "Hide X". */
+    private void addToggleRow(LinearLayout body, final boolean on,
+                              String label, final ToggleAction action) {
+        secondaryRow(body, (on ? "Hide " : "Show ") + label, false,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        action.run(!on);
+                        showSettingsMain();
+                    }
+                });
+    }
+
+    private void setHomeAppPresent(String id, boolean present) {
+        List<String> ids = homeAppIds();
+        if (present && !ids.contains(id)) ids.add(id);
+        if (!present) ids.remove(id);
+        saveHomeAppIds(ids);
+        refreshHomeApps();
+    }
+
+    private void postRebuild() {
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() { rebuildUI(); }
+        });
+    }
+
+    private void sendFeedback() {
+        Intent intent = new Intent(Intent.ACTION_SEND);
+        intent.setType("text/plain");
+        intent.putExtra(Intent.EXTRA_SUBJECT, "TakeBack feedback");
+        intent.putExtra(Intent.EXTRA_TEXT, "");
+        try {
+            startActivity(Intent.createChooser(intent, "Send feedback"));
+        } catch (Exception e) {
+            showToast("No app found to send feedback");
+        }
+    }
+
+    // ============================================================ default home
+
+    private boolean isDefaultHome() {
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                RoleManager rm = (RoleManager)
+                        getSystemService(Context.ROLE_SERVICE);
+                if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_HOME)) {
+                    return rm.isRoleHeld(RoleManager.ROLE_HOME);
+                }
+            }
+        } catch (Exception ignored) { }
+        Intent intent = new Intent(Intent.ACTION_MAIN);
+        intent.addCategory(Intent.CATEGORY_HOME);
+        ResolveInfo info = getPackageManager().resolveActivity(
+                intent, PackageManager.MATCH_DEFAULT_ONLY);
+        return info != null && info.activityInfo != null
+                && getPackageName().equals(info.activityInfo.packageName);
+    }
+
+    private void requestDefaultHome() {
+        if (isDefaultHome()) {
+            showToast("TakeBack is already your default launcher");
+            return;
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                RoleManager rm = (RoleManager)
+                        getSystemService(Context.ROLE_SERVICE);
+                if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_HOME)
+                        && !rm.isRoleHeld(RoleManager.ROLE_HOME)) {
+                    startActivityForResult(
+                            rm.createRequestRoleIntent(RoleManager.ROLE_HOME),
+                            REQ_HOME_ROLE);
+                    return;
+                }
+            }
+        } catch (Exception ignored) { }
+        try {
+            startActivity(new Intent(Settings.ACTION_HOME_SETTINGS));
+        } catch (Exception e) {
+            try {
+                startActivity(new Intent(Settings.ACTION_SETTINGS));
+            } catch (Exception e2) {
+                showToast("Open Settings \u2192 Apps \u2192 Default apps "
+                        + "\u2192 Home app");
+            }
+        }
+    }
+
+    // ============================================================ Private Space
+    // Android 15 Private Space: only visible to the default home app
+    // (ROLE_HOME) that declares ACCESS_HIDDEN_PROFILES. The private
+    // profile is identified by LauncherApps.getLauncherUserInfo(user)
+    // user type via reflection (compiling against SDK 34). Locked
+    // state exposes no private app names; unlock goes through the
+    // system authentication prompt. Private apps never enter allApps.
+
+    private void openPrivateSpace() {
+        privateOpen = true;
+        privateOverlay.setVisibility(View.VISIBLE);
+        privateOverlay.bringToFront();
+        refreshPrivateSpace();
+    }
+
+    private void closePrivateSpace() {
+        privateOpen = false;
+        if (privateOverlay != null) privateOverlay.setVisibility(View.GONE);
+        if (privateContent != null) privateContent.removeAllViews();
+    }
+
+    private LinearLayout privateShell() {
+        // Same header/body mechanics as Settings.
+        FrameLayout savedContent = settingsContent;
+        settingsContent = privateContent;
+        LinearLayout column = settingsColumn("Private Space",
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) { closePrivateSpace(); }
+                });
+        settingsContent = savedContent;
+        LinearLayout body = settingsScrollBody(column, false);
+        View navSpacer = new View(this);
+        column.addView(navSpacer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, navBarHeightPx() + dp(9)));
+        return body;
+    }
+
+    private void privateRow(LinearLayout body, String label,
+                            View.OnClickListener listener,
+                            View.OnLongClickListener longListener) {
+        TextView row = makeText(label, primarySp(), fgColor());
+        row.setSingleLine(true);
+        row.setEllipsize(TextUtils.TruncateAt.END);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(43), 0, dp(24), 0);
+        attachPressFade(row);
+        row.setContentDescription(label);
+        if (listener != null) row.setOnClickListener(listener);
+        if (longListener != null) row.setOnLongClickListener(longListener);
+        body.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(primarySp() + 30f)));
+    }
+
+    private void privateMessage(LinearLayout body, String text) {
+        TextView tv = makeText(text, 14f, mutedColor());
+        tv.setTypeface(typefaceLight());
+        tv.setPadding(dp(33), dp(8), dp(32), dp(16));
+        body.addView(tv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private void refreshPrivateSpace() {
+        if (!privateOpen) return;
+        UserHandle handle = findPrivateUser();
+        if (handle == null && privateHandle != null
+                && Boolean.TRUE.equals(tryPrivateQuiet(privateHandle))) {
+            // Locked Private Space disappears from profiles; that is
+            // "locked", not "unavailable".
+            handle = privateHandle;
+        }
+        LinearLayout body = privateShell();
+        if (handle == null) {
+            showPrivateUnavailable(body, !isDefaultHome());
+            return;
+        }
+        privateHandle = handle;
+        if (isPrivateQuiet(handle)) {
+            privateMessage(body, "Private Space is locked.\n"
+                    + "Unlock to see your private apps.");
+            privateRow(body, "Unlock", new View.OnClickListener() {
+                @Override
+                public void onClick(View v) { unlockPrivateSpace(); }
+            }, null);
+            return;
+        }
+        List<AppEntry> apps = loadPrivateApps(handle);
+        if (apps == null) {
+            privateMessage(body, "Private Space is locked.\n"
+                    + "Unlock to see your private apps.");
+            privateRow(body, "Unlock", new View.OnClickListener() {
+                @Override
+                public void onClick(View v) { unlockPrivateSpace(); }
+            }, null);
+            return;
+        }
+        if (apps.isEmpty()) {
+            privateMessage(body, "No apps in Private Space yet.");
+        }
+        for (final AppEntry entry : apps) {
+            privateRow(body, entry.label, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) { launchApp(entry, v); }
+            }, new View.OnLongClickListener() {
+                @Override
+                public boolean onLongClick(View v) {
+                    showPrivateAppMenu(entry);
+                    return true;
+                }
+            });
+        }
+        privateRow(body, "Lock", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { lockPrivateSpace(); }
+        }, null);
+    }
+
+    private void showPrivateAppMenu(final AppEntry entry) {
+        List<MenuItem> items = new ArrayList<MenuItem>();
+        items.add(new MenuItem("App Info", false, new MenuAction() {
+            @Override
+            public void run() { openAppInfo(entry); }
+        }));
+        showMenu(entry.label, items);
+    }
+
+    private void showPrivateUnavailable(LinearLayout body,
+                                        boolean notDefaultHome) {
+        if (Build.VERSION.SDK_INT < 35) {
+            privateMessage(body,
+                    "Private Space needs Android 15. This phone is on "
+                            + "Android " + Build.VERSION.RELEASE
+                            + ", so it can't open here yet.");
+            privateRow(body, "Open Settings", new View.OnClickListener() {
+                @Override
+                public void onClick(View v) { openPrivacySettings(); }
+            }, null);
+        } else if (notDefaultHome) {
+            privateMessage(body,
+                    "Android only reveals Private Space to your default "
+                            + "home app, and TakeBack isn't set as default "
+                            + "yet. Set it as default, then open Private "
+                            + "Space again.");
+            privateRow(body, "Set as Default", new View.OnClickListener() {
+                @Override
+                public void onClick(View v) { requestDefaultHome(); }
+            }, null);
+        } else {
+            privateMessage(body,
+                    "TakeBack is your default home app, but Android "
+                            + "didn't reveal a Private Space profile. It "
+                            + "may not be set up yet: Settings \u2192 "
+                            + "Security & privacy \u2192 Private space."
+                            + (privateDiagnostic.isEmpty() ? ""
+                                    : "\n\nDetail: " + privateDiagnostic));
+            privateRow(body, "Open Settings", new View.OnClickListener() {
+                @Override
+                public void onClick(View v) { openPrivacySettings(); }
+            }, null);
+        }
+    }
+
+    private void openPrivacySettings() {
+        String[] actions = {
+                Settings.ACTION_PRIVACY_SETTINGS,
+                Settings.ACTION_SECURITY_SETTINGS,
+                Settings.ACTION_SETTINGS
+        };
+        for (String action : actions) {
+            try {
+                Intent intent = new Intent(action);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(intent);
+                return;
+            } catch (Exception ignored) { }
+        }
+        showToast("Open Settings \u2192 Security & privacy \u2192 Private space");
+    }
+
+    private UserHandle findPrivateUser() {
+        privateDiagnostic = "";
+        if (Build.VERSION.SDK_INT < 35) {
+            privateDiagnostic = "Android " + Build.VERSION.RELEASE
+                    + " (Private Space needs Android 15+)";
+            return null;
+        }
+        try {
+            LauncherApps launcherApps = (LauncherApps)
+                    getSystemService(Context.LAUNCHER_APPS_SERVICE);
+            UserManager userManager = (UserManager)
+                    getSystemService(Context.USER_SERVICE);
+            if (launcherApps == null) {
+                privateDiagnostic = "LauncherApps service unavailable";
+                return null;
+            }
+            List<UserHandle> candidates = new ArrayList<UserHandle>();
+            try {
+                for (UserHandle h : launcherApps.getProfiles()) {
+                    if (!candidates.contains(h)) candidates.add(h);
+                }
+            } catch (Throwable e) {
+                privateDiagnostic = "getProfiles: " + describeError(e);
+            }
+            if (userManager != null) {
+                try {
+                    for (UserHandle h : userManager.getUserProfiles()) {
+                        if (!candidates.contains(h)) candidates.add(h);
+                    }
+                } catch (Throwable e) {
+                    if (privateDiagnostic.isEmpty()) {
+                        privateDiagnostic = "getUserProfiles: "
+                                + describeError(e);
+                    }
+                }
+            }
+            Method getInfo;
+            try {
+                getInfo = launcherApps.getClass().getMethod(
+                        "getLauncherUserInfo", UserHandle.class);
+            } catch (Exception e) {
+                privateDiagnostic = "getLauncherUserInfo missing: "
+                        + describeError(e);
+                return null;
+            }
+            UserHandle mine = Process.myUserHandle();
+            int otherProfiles = 0;
+            for (UserHandle handle : candidates) {
+                if (handle == null || handle.equals(mine)) continue;
+                otherProfiles++;
+                try {
+                    Object info = getInfo.invoke(launcherApps, handle);
+                    if (info == null) continue;
+                    Object type = info.getClass()
+                            .getMethod("getUserType").invoke(info);
+                    if ("android.os.usertype.profile.PRIVATE".equals(type)) {
+                        return handle;
+                    }
+                } catch (Throwable e) {
+                    Throwable cause = e.getCause() != null
+                            ? e.getCause() : e;
+                    if (privateDiagnostic.isEmpty()) {
+                        privateDiagnostic = "profile check: "
+                                + describeError(cause);
+                    }
+                }
+            }
+            if (privateDiagnostic.isEmpty()) {
+                privateDiagnostic = "profiles visible to TakeBack: "
+                        + candidates.size() + " (" + otherProfiles
+                        + " other), none is Private Space";
+            }
+        } catch (Throwable e) {
+            privateDiagnostic = describeError(e);
+        }
+        return null;
+    }
+
+    private String describeError(Throwable e) {
+        if (e == null) return "";
+        String msg = e.getMessage();
+        return e.getClass().getSimpleName()
+                + (msg == null || msg.isEmpty() ? "" : ": " + msg);
+    }
+
+    private boolean isPrivateQuiet(UserHandle handle) {
+        Boolean quiet = tryPrivateQuiet(handle);
+        return quiet == null || quiet.booleanValue(); // fail closed
+    }
+
+    private Boolean tryPrivateQuiet(UserHandle handle) {
+        try {
+            UserManager userManager = (UserManager)
+                    getSystemService(Context.USER_SERVICE);
+            if (userManager == null) return null;
+            return Boolean.valueOf(userManager.isQuietModeEnabled(handle));
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    /** Private apps A-Z, or null if the profile cannot be read. */
+    private List<AppEntry> loadPrivateApps(UserHandle handle) {
+        LauncherApps launcherApps = (LauncherApps)
+                getSystemService(Context.LAUNCHER_APPS_SERVICE);
+        if (launcherApps == null) return null;
+        List<LauncherActivityInfo> infos;
+        try {
+            infos = launcherApps.getActivityList(null, handle);
+        } catch (Throwable e) {
+            return null;
+        }
+        if (infos == null) return new ArrayList<AppEntry>();
+        Map<String, AppEntry> byPackage = new HashMap<String, AppEntry>();
+        for (LauncherActivityInfo info : infos) {
+            try {
+                ComponentName component = info.getComponentName();
+                if (component == null) continue;
+                String pkg = component.getPackageName();
+                if (pkg == null || pkg.equals(getPackageName())) continue;
+                if (byPackage.containsKey(pkg)) continue;
+                AppEntry entry = new AppEntry();
+                entry.packageName = pkg;
+                entry.component = component;
+                entry.user = handle;
+                CharSequence label = info.getLabel();
+                entry.label = (label == null
+                        || label.toString().trim().isEmpty())
+                        ? pkg : label.toString().trim();
+                try {
+                    ApplicationInfo ai = info.getApplicationInfo();
+                    entry.systemApp = ai != null
+                            && (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+                } catch (Exception ignored) { }
+                byPackage.put(pkg, entry);
+            } catch (Exception ignored) { }
+        }
+        List<AppEntry> apps = new ArrayList<AppEntry>(byPackage.values());
+        Collections.sort(apps, new Comparator<AppEntry>() {
+            @Override
+            public int compare(AppEntry a, AppEntry b) {
+                int c = String.CASE_INSENSITIVE_ORDER.compare(a.label, b.label);
+                if (c != 0) return c;
+                return a.packageName.compareTo(b.packageName);
+            }
+        });
+        return apps;
+    }
+
+    private void unlockPrivateSpace() {
+        UserHandle handle = privateHandle != null
+                ? privateHandle : findPrivateUser();
+        if (handle == null) {
+            refreshPrivateSpace();
+            return;
+        }
+        privateHandle = handle;
+        boolean requested = false;
+        String error = "";
+        try {
+            UserManager userManager = (UserManager)
+                    getSystemService(Context.USER_SERVICE);
+            if (userManager != null) {
+                requested = userManager.requestQuietModeEnabled(false, handle);
+            } else {
+                error = "UserManager unavailable";
+            }
+        } catch (Throwable e) {
+            error = describeError(e);
+        }
+        if (!requested) {
+            showToast("Couldn't unlock Private Space"
+                    + (error.isEmpty()
+                            ? " (Android refused the unlock request)"
+                            : " (" + error + ")"));
+            refreshPrivateSpace();
+        } else if (!isPrivateQuiet(handle)) {
+            refreshPrivateSpace();
+        } else {
+            mainHandler.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (privateOpen) refreshPrivateSpace();
+                }
+            }, 1200);
+        }
+    }
+
+    private void lockPrivateSpace() {
+        UserHandle handle = privateHandle != null
+                ? privateHandle : findPrivateUser();
+        boolean requested = false;
+        String lockError = handle == null ? "profile not found" : "";
+        if (handle != null) {
+            try {
+                UserManager userManager = (UserManager)
+                        getSystemService(Context.USER_SERVICE);
+                if (userManager != null) {
+                    requested = userManager.requestQuietModeEnabled(
+                            true, handle);
+                } else {
+                    lockError = "UserManager unavailable";
+                }
+            } catch (Throwable e) {
+                lockError = describeError(e);
+            }
+        }
+        // Immediately show locked (private names gone), without
+        // waiting for the broadcast.
+        LinearLayout body = privateShell();
+        privateMessage(body, "Private Space is locked.\n"
+                + "Unlock to see your private apps.");
+        privateRow(body, "Unlock", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { unlockPrivateSpace(); }
+        }, null);
+        mainHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (privateOpen) refreshPrivateSpace();
+            }
+        }, 900);
+        if (!requested) {
+            showToast("Couldn't lock Private Space"
+                    + (lockError.isEmpty()
+                            ? " (Android refused the lock request)"
+                            : " (" + lockError + ")"));
+            mainHandler.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (privateOpen) refreshPrivateSpace();
+                }
+            }, 700);
+        }
+    }
+}
