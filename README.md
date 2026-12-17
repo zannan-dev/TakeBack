@@ -17,8 +17,10 @@ and the few apps you actually use, as plain text on black.
   at the bottom to remove. Unlimited, everything is free.
 - **App list:** swipe left from home with a continuous
   finger-following slide. Text-only A–Z list with an alphabet index
-  on the right edge (scrub bubble while dragging), optional search
-  bar, long-press for favourites / hide / rename / app info /
+  on the right edge (scrub bubble while dragging), floating
+  bottom search pill (type or tap the mic for voice search;
+  can be hidden in Launcher Preferences), long-press for
+  favourites / hide / rename / app info /
   uninstall. Swipe right or Back returns home.
 - **Gestures:** fling down for notifications, double-tap to lock
   (optional accessibility service, lock only — reads no content).
@@ -53,4 +55,4 @@ Min SDK 26, target SDK 34.
 
 ## Version
 
-v1.4.12
+v1.4.15
