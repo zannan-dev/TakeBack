@@ -278,6 +278,33 @@ public class MainActivity extends Activity {
     private final BroadcastReceiver profileReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
+            String action = intent.getAction();
+            boolean available = "android.intent.action.PROFILE_AVAILABLE"
+                    .equals(action)
+                    || Intent.ACTION_MANAGED_PROFILE_AVAILABLE.equals(action);
+            boolean unavailable = "android.intent.action.PROFILE_UNAVAILABLE"
+                    .equals(action)
+                    || Intent.ACTION_MANAGED_PROFILE_UNAVAILABLE.equals(action);
+            if (!available && !unavailable) return;
+            // PROFILE_AVAILABLE/UNAVAILABLE are the Private Space
+            // broadcasts; EXTRA_USER identifies the private profile
+            // even while locked/hidden from enumeration.
+            if ("android.intent.action.PROFILE_AVAILABLE".equals(action)
+                    || "android.intent.action.PROFILE_UNAVAILABLE"
+                            .equals(action)) {
+                try {
+                    Object extra = intent.getParcelableExtra(
+                            "android.intent.extra.USER");
+                    if (extra instanceof UserHandle) {
+                        privateHandle = (UserHandle) extra;
+                    }
+                } catch (Throwable ignored) { }
+            }
+            if (unavailable && privateContent != null) {
+                // Locked (by us, system, or auto-lock): no private
+                // names may stay in the UI.
+                privateContent.removeAllViews();
+            }
             if (privateOpen) refreshPrivateSpace();
         }
     };
@@ -307,12 +334,15 @@ public class MainActivity extends Activity {
         pkg.addAction(Intent.ACTION_PACKAGE_CHANGED);
         pkg.addDataScheme("package");
         registerReceiver(packageReceiver, pkg);
-        if (Build.VERSION.SDK_INT >= 35) {
-            IntentFilter prof = new IntentFilter();
-            prof.addAction("android.intent.action.PROFILE_AVAILABLE");
-            prof.addAction("android.intent.action.PROFILE_UNAVAILABLE");
-            registerReceiver(profileReceiver, prof);
-        }
+        // String literals: PROFILE_* constants are API 35, we
+        // compile against SDK 34. Managed-profile actions cover
+        // the same quiet-mode change on the work-profile path.
+        IntentFilter prof = new IntentFilter();
+        prof.addAction("android.intent.action.PROFILE_AVAILABLE");
+        prof.addAction("android.intent.action.PROFILE_UNAVAILABLE");
+        prof.addAction(Intent.ACTION_MANAGED_PROFILE_AVAILABLE);
+        prof.addAction(Intent.ACTION_MANAGED_PROFILE_UNAVAILABLE);
+        registerReceiver(profileReceiver, prof);
         refreshApps(true);
     }
 
@@ -361,9 +391,7 @@ public class MainActivity extends Activity {
         super.onDestroy();
         try { unregisterReceiver(batteryReceiver); } catch (Exception ignored) { }
         try { unregisterReceiver(packageReceiver); } catch (Exception ignored) { }
-        if (Build.VERSION.SDK_INT >= 35) {
-            try { unregisterReceiver(profileReceiver); } catch (Exception ignored) { }
-        }
+        try { unregisterReceiver(profileReceiver); } catch (Exception ignored) { }
     }
 
     /**
@@ -390,6 +418,22 @@ public class MainActivity extends Activity {
             closePrivateSpace();
         } else if (pager != null && pager.page == 1) {
             pager.goToPage(0, true);
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode,
+                                    Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_HOME_ROLE) {
+            if (setDefaultView != null) {
+                setDefaultView.setVisibility(
+                        isDefaultHome() ? View.GONE : View.VISIBLE);
+            }
+            if (isDefaultHome()) {
+                showToast("TakeBack is now your default launcher");
+            }
+            if (privateOpen) refreshPrivateSpace();
         }
     }
 
@@ -1135,6 +1179,50 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------------ app list page
 
+    /**
+     * Top padding so the first app's glyph top sits ~14dp below
+     * the home clock's glyph top (Zannan: app-list top a little
+     * higher like the home top widget, then "make slight lower"
+     * than flush with the clock in v1.4.8; still ~32dp higher
+     * than the original 89dp-padding position).
+     * section a little higher, like the home top widget; the
+     * reference list genuinely starts lower — header margin 100
+     * with initial offset 100, first row top at 100dp — so this
+     * is a deliberate deviation from Indistract).
+     *
+     * Clock glyph top = safeTop + widget padding 5 + cap offset
+     * in its 25sp line box. Row glyph offset = centred line box
+     * in the (primarySp + 30)dp row + cap offset. Cap height is
+     * approximated as 0.71em (Roboto digits/caps). Because both
+     * sides use safeTopPx(), alignment holds with the status
+     * bar hidden (cutout inset) or shown (status-bar inset),
+     * and the Paint metrics track font choice/size.
+     */
+    private int appListTopPaddingPx() {
+        Paint paint = new Paint();
+        paint.setTypeface(typeface());
+        float clockPx = TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_SP, 25f,
+                getResources().getDisplayMetrics());
+        paint.setTextSize(clockPx);
+        Paint.FontMetrics clockFm = paint.getFontMetrics();
+        float clockGlyphTop = safeTopPx() + dp(5)
+                - clockFm.top - 0.71f * clockPx;
+        float rowPx = TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_SP, primarySp(),
+                getResources().getDisplayMetrics());
+        paint.setTextSize(rowPx);
+        Paint.FontMetrics rowFm = paint.getFontMetrics();
+        float rowLineHeight = rowFm.bottom - rowFm.top;
+        float rowGlyphOffset = (dp(primarySp() + 30f) - rowLineHeight) / 2f
+                - rowFm.top - 0.71f * rowPx;
+        // Never negative: with no cutout and the status bar
+        // hidden, safeTop is 0 and the row simply starts at the
+        // screen top, glyph a few dp below the clock glyph.
+        return Math.max(0, Math.round(clockGlyphTop - rowGlyphOffset))
+                + dp(14);
+    }
+
     private FrameLayout buildListPage() {
         FrameLayout page = new FrameLayout(this);
         page.setBackgroundColor(bgColor());
@@ -1152,7 +1240,17 @@ public class MainActivity extends Activity {
         appListView.setOverScrollMode(View.OVER_SCROLL_NEVER);
         appListView.setCacheColorHint(Color.TRANSPARENT);
         appListView.setSelector(android.R.color.transparent);
-        appListView.setPadding(0, showSearchBar ? statusBarHeightPx() + dp(73) + dp(89) : dp(89), 0, dp(48));
+        // Search off: first app glyph ~14dp below the home
+        // clock glyph. Search on: search field and first app
+        // shift down by the same 14dp for consistency. The
+        // search field rises to the
+        // same top section (safeTop + 4, like the clock widget
+        // box) and the first app sits one small gap below it
+        // instead of the old ~110dp void. jumpToIndex reads
+        // getPaddingTop() live, so the 30% landing is unchanged.
+        appListView.setPadding(0, showSearchBar
+                ? safeTopPx() + dp(18) + dp(65) + dp(8)
+                : appListTopPaddingPx(), 0, dp(48));
         appListView.setClipToPadding(false);
         appAdapter = new AppListAdapter();
         appListView.setAdapter(appAdapter);
@@ -1222,7 +1320,7 @@ public class MainActivity extends Activity {
                             ViewGroup.LayoutParams.MATCH_PARENT, dp(65));
             searchParams.leftMargin = dp(8);
             searchParams.rightMargin = dp(8);
-            searchParams.topMargin = statusBarHeightPx() + dp(4);
+            searchParams.topMargin = safeTopPx() + dp(18);
             page.addView(searchView, searchParams);
         } else {
             searchView = null;
@@ -1264,7 +1362,8 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     dp(primarySp() + 30f)));
             row.setTextSize(TypedValue.COMPLEX_UNIT_SP, primarySp());
-            row.setTextColor(fgColor());
+            row.setTextColor(position < visibleApps.size()
+                    ? fgColor() : privateSpaceRowColor());
             row.setTypeface(typeface());
             row.setIncludeFontPadding(true);
             String rowLabel = position < visibleApps.size()
@@ -2679,7 +2778,8 @@ public class MainActivity extends Activity {
         tasksContent.removeAllViews();
         LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
-        column.setPadding(0, statusBarHeightPx(), 0, navBarHeightPx());
+        // Same header top as Settings/Private Space (no gap).
+        column.setPadding(0, headerTopPaddingPx(), 0, navBarHeightPx());
         tasksContent.addView(column, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
@@ -3266,18 +3366,60 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Settings header (reference): root paddingTop = status-bar
-     * height, header row padding 10, back icon 30 at left 10,
-     * title 30sp margin 10 centred, spacer marginTop 20.
-     * The extra 11dp top offset calibrates the title glyph to
-     * Zannan's screenshot (title top ~88dp); see report.
+     * Top padding for Settings / Private Space / Tasks headers.
+     * The title glyph top aligns with the app-list first app
+     * glyph top (home clock glyph top + 14dp, the v1.4.9 top
+     * section), instead of the old stack of ignoring-visibility
+     * status-bar height + 11dp calibration + header padding 10 +
+     * title margin 10, which left the title glyph at ~99dp with
+     * an unwanted empty gap above it while the clock sat at
+     * ~61dp. Both sides use safeTopPx(), so the header tracks
+     * the cutout inset (status bar hidden) and the status-bar
+     * inset (shown) and never goes under either; Paint metrics
+     * track the chosen font. Title is fixed 30sp, so Font Size
+     * Medium/Large do not move or clip it.
+     */
+    private int headerTopPaddingPx() {
+        Paint paint = new Paint();
+        paint.setTypeface(typeface());
+        float clockPx = TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_SP, 25f,
+                getResources().getDisplayMetrics());
+        paint.setTextSize(clockPx);
+        Paint.FontMetrics clockFm = paint.getFontMetrics();
+        float clockGlyphTop = safeTopPx() + dp(5)
+                - clockFm.top - 0.71f * clockPx;
+        float titlePx = TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_SP, 30f,
+                getResources().getDisplayMetrics());
+        paint.setTextSize(titlePx);
+        Paint.FontMetrics titleFm = paint.getFontMetrics();
+        float titleGlyphOffset = -titleFm.top - 0.71f * titlePx;
+        // Header padding 10 + title margin 10 sit above the
+        // title view; align its glyph with clock glyph + 14dp.
+        float pad = clockGlyphTop + dp(14) - dp(20)
+                - titleGlyphOffset;
+        return Math.max(0, Math.round(pad));
+    }
+
+    /**
+     * Settings header: header row padding 10, back icon 30 at
+     * left 10, title 30sp margin 10 centred, spacer 20 below.
+     * Column top padding comes from headerTopPaddingPx() so
+     * there is no excess gap above the title/back arrow.
      */
     private LinearLayout settingsColumn(String title,
                                         View.OnClickListener backAction) {
+        return settingsColumn(title, backAction, 20);
+    }
+
+    private LinearLayout settingsColumn(String title,
+                                        View.OnClickListener backAction,
+                                        int spacerDp) {
         settingsContent.removeAllViews();
         LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
-        column.setPadding(0, statusBarHeightPx() + dp(11), 0, 0);
+        column.setPadding(0, headerTopPaddingPx(), 0, 0);
         settingsContent.addView(column, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
@@ -3305,12 +3447,17 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         View spacer = new View(this);
         LinearLayout.LayoutParams spacerParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(20));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(spacerDp));
         column.addView(spacer, spacerParams);
         return column;
     }
 
-    /** Scrollable settings body: marginTop 30, marginBottom 10. */
+    /**
+     * Scrollable settings body: no top margin (the 20dp spacer
+     * under the header is the only gap before the first item;
+     * a former extra 30dp margin made 50dp of empty space),
+     * marginBottom 10.
+     */
     private LinearLayout settingsScrollBody(LinearLayout column,
                                             boolean flexEnd) {
         ScrollView scroll = new ScrollView(this);
@@ -3326,7 +3473,6 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0);
         scrollParams.weight = 1f;
-        scrollParams.topMargin = dp(30);
         scrollParams.bottomMargin = dp(10);
         column.addView(scroll, scrollParams);
         return body;
@@ -3414,12 +3560,17 @@ public class MainActivity extends Activity {
     }
 
     private void showSettingsMain() {
+        // Main page only: no spacer under the header and items
+        // stack from the top. The former bottom-anchored flex
+        // left a ~320dp empty band between the title and the
+        // first item. Sub-pages/Private/Tasks keep the shared
+        // 20dp spacer and their v1.4.11 geometry.
         LinearLayout column = settingsColumn("Settings",
                 new View.OnClickListener() {
                     @Override
                     public void onClick(View v) { settingsBack(); }
-                });
-        LinearLayout body = settingsScrollBody(column, true);
+                }, 0);
+        LinearLayout body = settingsScrollBody(column, false);
         String[] labels = {
                 "Launcher Preferences", "Change Theme", "Icon Packs",
                 "Choose Font", "Font Size", "More", "Upgrade to Pro"
@@ -3442,17 +3593,14 @@ public class MainActivity extends Activity {
                 addSectionOptions(body, section);
             }
         }
-        // Feedback is pinned below the scroll area, then nav spacer.
-        LinearLayout feedbackBox = new LinearLayout(this);
-        feedbackBox.setOrientation(LinearLayout.VERTICAL);
-        mainSettingsItem(feedbackBox, "Feedback",
+        // Feedback sits in the stack as the eighth item;
+        // pinning it to the bottom recreated a large empty
+        // band between it and the items above.
+        mainSettingsItem(body, "Feedback",
                 new View.OnClickListener() {
                     @Override
                     public void onClick(View v) { sendFeedback(); }
                 });
-        column.addView(feedbackBox, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
         View navSpacer = new View(this);
         column.addView(navSpacer, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, navBarHeightPx() + dp(9)));
@@ -3964,10 +4112,33 @@ public class MainActivity extends Activity {
         return body;
     }
 
+    /** Private app/action text inside the overlay: full theme
+     *  foreground, same as normal app rows. */
+    private int privateTextColor() { return fgColor(); }
+
+    /** "Private Space" row in the main app list: grey — theme
+     *  foreground blended 38% toward the background, so it is
+     *  clearly dimmer than app names on every theme (mutedColor
+     *  equals fg on most themes, so it cannot be used here).
+     *  Black theme #FFFFFF -> #9E9E9E; White theme #000000 ->
+     *  #616161. Scrub dimming still multiplies row alpha. */
+    private int privateSpaceRowColor() {
+        int fg = fgColor();
+        int bg = bgColor();
+        float t = 0.38f;
+        int r = Math.round(Color.red(fg)
+                + (Color.red(bg) - Color.red(fg)) * t);
+        int g = Math.round(Color.green(fg)
+                + (Color.green(bg) - Color.green(fg)) * t);
+        int b = Math.round(Color.blue(fg)
+                + (Color.blue(bg) - Color.blue(fg)) * t);
+        return Color.rgb(r, g, b);
+    }
+
     private void privateRow(LinearLayout body, String label,
                             View.OnClickListener listener,
                             View.OnLongClickListener longListener) {
-        TextView row = makeText(label, primarySp(), fgColor());
+        TextView row = makeText(label, primarySp(), privateTextColor());
         row.setSingleLine(true);
         row.setEllipsize(TextUtils.TruncateAt.END);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -4005,6 +4176,13 @@ public class MainActivity extends Activity {
             return;
         }
         privateHandle = handle;
+        if (!isDefaultHome()) {
+            // Profile can be enumerated before the role is held,
+            // but Android only lets the foreground default
+            // launcher toggle quiet mode. Guide, don't fail.
+            showPrivateUnavailable(body, true);
+            return;
+        }
         if (isPrivateQuiet(handle)) {
             privateMessage(body, "Private Space is locked.\n"
                     + "Unlock to see your private apps.");
@@ -4017,7 +4195,9 @@ public class MainActivity extends Activity {
         List<AppEntry> apps = loadPrivateApps(handle);
         if (apps == null) {
             privateMessage(body, "Private Space is locked.\n"
-                    + "Unlock to see your private apps.");
+                    + "Unlock to see your private apps."
+                    + (privateDiagnostic.isEmpty() ? ""
+                            : "\n\nDetail: " + privateDiagnostic));
             privateRow(body, "Unlock", new View.OnClickListener() {
                 @Override
                 public void onClick(View v) { unlockPrivateSpace(); }
@@ -4091,6 +4271,26 @@ public class MainActivity extends Activity {
     }
 
     private void openPrivacySettings() {
+        // Official route when available (API 35+, default home):
+        // LauncherApps.getPrivateSpaceSettingsIntent() via
+        // reflection (compiling against SDK 34).
+        if (Build.VERSION.SDK_INT >= 35 && isDefaultHome()) {
+            try {
+                LauncherApps launcherApps = (LauncherApps)
+                        getSystemService(Context.LAUNCHER_APPS_SERVICE);
+                if (launcherApps != null) {
+                    Object sender = launcherApps.getClass()
+                            .getMethod("getPrivateSpaceSettingsIntent")
+                            .invoke(launcherApps);
+                    if (sender instanceof android.content.IntentSender) {
+                        startIntentSenderForResult(
+                                (android.content.IntentSender) sender,
+                                0, null, 0, 0, 0);
+                        return;
+                    }
+                }
+            } catch (Throwable ignored) { }
+        }
         String[] actions = {
                 Settings.ACTION_PRIVACY_SETTINGS,
                 Settings.ACTION_SECURITY_SETTINGS,
@@ -4105,6 +4305,23 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) { }
         }
         showToast("Open Settings \u2192 Security & privacy \u2192 Private space");
+    }
+
+    /** One-line state for diagnostics: default-home role,
+     *  ACCESS_HIDDEN_PROFILES grant, quiet state, API level. */
+    private String privateStateDetail(UserHandle handle) {
+        boolean perm = false;
+        try {
+            perm = checkSelfPermission(
+                    "android.permission.ACCESS_HIDDEN_PROFILES")
+                    == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable ignored) { }
+        Boolean quiet = handle == null ? null : tryPrivateQuiet(handle);
+        return "defaultHome=" + isDefaultHome()
+                + ", hiddenProfilesPerm=" + perm
+                + ", quiet=" + (quiet == null ? "unknown" : quiet)
+                + ", Android " + Build.VERSION.RELEASE
+                + " (API " + Build.VERSION.SDK_INT + ")";
     }
 
     private UserHandle findPrivateUser() {
@@ -4217,6 +4434,8 @@ public class MainActivity extends Activity {
         try {
             infos = launcherApps.getActivityList(null, handle);
         } catch (Throwable e) {
+            privateDiagnostic = "getActivityList: " + describeError(e)
+                    + "; " + privateStateDetail(handle);
             return null;
         }
         if (infos == null) return new ArrayList<AppEntry>();
@@ -4264,34 +4483,54 @@ public class MainActivity extends Activity {
             return;
         }
         privateHandle = handle;
-        boolean requested = false;
+        if (!isDefaultHome()) {
+            refreshPrivateSpace(); // shows Set as Default guidance
+            return;
+        }
+        if (!isPrivateQuiet(handle)) {
+            refreshPrivateSpace(); // already unlocked
+            return;
+        }
+        boolean credentialNeeded = false;
         String error = "";
         try {
             UserManager userManager = (UserManager)
                     getSystemService(Context.USER_SERVICE);
             if (userManager != null) {
-                requested = userManager.requestQuietModeEnabled(false, handle);
+                // Android docs: returns FALSE if the user's
+                // credential is needed to turn off quiet mode —
+                // the system confirm-credential screen is shown.
+                // False is the normal locked-with-PIN/biometric
+                // path, NOT a refusal. True = no credential was
+                // needed and quiet mode is being turned off.
+                credentialNeeded = !userManager
+                        .requestQuietModeEnabled(false, handle);
             } else {
                 error = "UserManager unavailable";
             }
         } catch (Throwable e) {
-            error = describeError(e);
+            // SecurityException here = caller is not the
+            // foreground default launcher; IllegalArgument =
+            // handle is not a profile.
+            error = describeError(e) + "; " + privateStateDetail(handle);
         }
-        if (!requested) {
-            showToast("Couldn't unlock Private Space"
-                    + (error.isEmpty()
-                            ? " (Android refused the unlock request)"
-                            : " (" + error + ")"));
+        if (!error.isEmpty()) {
+            showToast("Couldn't unlock Private Space (" + error + ")");
             refreshPrivateSpace();
-        } else if (!isPrivateQuiet(handle)) {
-            refreshPrivateSpace();
-        } else {
+            return;
+        }
+        // Credential prompt (or unlock) is in progress. Do not
+        // toast an error and do not rebuild the overlay under
+        // the system prompt. PROFILE_AVAILABLE broadcast and
+        // onResume refresh on return; delayed rechecks cover a
+        // prompt that completes without either.
+        for (long delay : new long[] { 1200L, 3000L, 6000L }) {
             mainHandler.postDelayed(new Runnable() {
                 @Override
                 public void run() {
-                    if (privateOpen) refreshPrivateSpace();
+                    if (privateOpen && resumed) refreshPrivateSpace();
                 }
-            }, 1200);
+            }, delay);
         }
     }
 
@@ -4329,11 +4568,16 @@ public class MainActivity extends Activity {
                 if (privateOpen) refreshPrivateSpace();
             }
         }, 900);
+        if (!requested && handle != null
+                && Boolean.TRUE.equals(tryPrivateQuiet(handle))) {
+            requested = true; // already locked; nothing to do
+        }
         if (!requested) {
-            showToast("Couldn't lock Private Space"
+            showToast("Couldn't lock Private Space ("
                     + (lockError.isEmpty()
-                            ? " (Android refused the lock request)"
-                            : " (" + lockError + ")"));
+                            ? "request returned false; "
+                                    + privateStateDetail(handle)
+                            : lockError) + ")");
             mainHandler.postDelayed(new Runnable() {
                 @Override
                 public void run() {
