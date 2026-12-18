@@ -21,9 +21,11 @@ import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.content.res.ColorStateList;
 import android.graphics.Canvas;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.location.Location;
@@ -40,6 +42,7 @@ import android.os.UserManager;
 import android.provider.AlarmClock;
 import android.provider.CalendarContract;
 import android.provider.Settings;
+import android.speech.RecognizerIntent;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -53,7 +56,10 @@ import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowInsetsAnimation;
 import android.view.WindowInsetsController;
+import android.view.animation.DecelerateInterpolator;
+import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.BaseAdapter;
 import android.widget.EditText;
@@ -70,6 +76,7 @@ import java.io.InputStreamReader;
 import java.lang.reflect.Method;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.text.Normalizer;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -105,12 +112,14 @@ public class MainActivity extends Activity {
     private static final String KEY_SHOW_DATE = "showDate";
     private static final String KEY_SHOW_STATUS_BAR = "showStatusBar";
     private static final String KEY_SHOW_SEARCH = "showSearchBar";
+    private static final String KEY_SEARCH_PILL = "searchPillMigrated";
     private static final String KEY_SHOW_ALPHABET = "showAlphabet";
     private static final String KEY_SHOW_SETTINGS_BUTTON = "showSettingsButton";
     private static final String KEY_SHOW_DAY_PROGRESS = "showDayProgress";
     private static final String KEY_SHOW_YEAR_PROGRESS = "showYearProgress";
     private static final String KEY_YIP_DISMISSED = "yipDismissedPercent";
     private static final String KEY_SHOW_CALENDAR = "showCalendar";
+    private static final String KEY_CALENDAR_CACHE = "calendarCache"; // day|text
     private static final String KEY_SHOW_WEATHER = "showWeather";
     private static final String KEY_WEATHER_CELSIUS = "weatherCelsius";
     private static final String KEY_SHOW_SCREEN_TIME = "showScreenTime";
@@ -120,6 +129,7 @@ public class MainActivity extends Activity {
     private static final String KEY_TASKS = "internalTasks"; // JSON array
     private static final int REQ_CALENDAR = 42;
     private static final int REQ_LOCATION = 43;
+    private static final int REQ_VOICE = 44;
     private static final String KEY_HIDDEN_APPS = "hiddenApps";
     private static final String KEY_RENAMES = "renames"; // JSON pkg->name
 
@@ -144,7 +154,7 @@ public class MainActivity extends Activity {
     private static final String ID_CALLS = "calls";
     private static final String ID_TASKS = "tasks";
     private static final String PKG_TASKS = "com.google.android.apps.tasks";
-    private static final int REQ_HOME_ROLE = 41;
+    private static final int REQ_HOME_SETTINGS = 41;
 
     // ------------------------------------------------------------ model
 
@@ -172,7 +182,7 @@ public class MainActivity extends Activity {
     private boolean showClock = true;
     private boolean showDate = true;
     private boolean showStatusBar = false;
-    private boolean showSearchBar = false;
+    private boolean showSearchBar = true;
     private boolean showAlphabet = true;
     private boolean showSettingsButton = false;
     // Reference defaults for these widgets are ON, but Zannan's
@@ -191,6 +201,7 @@ public class MainActivity extends Activity {
     private boolean tasksOpen = false;
     private boolean screenTimeNeedsAccess = false;
     private String weatherText = "";
+    private String calendarText = "";
     private long weatherFetchedAt = 0L;
     private final java.util.Map<String, Long> screenTimeByPkg =
             new HashMap<String, Long>();
@@ -205,6 +216,53 @@ public class MainActivity extends Activity {
     private int safeInsetBottomPx = -1;
     private int safeInsetLeftPx = -1;
     private int safeInsetRightPx = -1;
+    // Insets the current view tree was actually built with.
+    // Opening the keyboard can transiently change the reported
+    // status/navigation safe insets; rebuilding for that would
+    // recreate the search EditText and drop focus + keyboard
+    // mid-tap. Such changes are deferred (pendingInsetRebuild)
+    // and only applied if they are still in effect once the
+    // keyboard is closed and search is unfocused.
+    private int appliedInsetTopPx = -1;
+    private int appliedInsetBottomPx = -1;
+    private int appliedSafeTopPx = -1;
+    private int appliedSafeBottomPx = -1;
+    private int appliedSafeLeftPx = -1;
+    private int appliedSafeRightPx = -1;
+    private boolean pendingInsetRebuild = false;
+    // Voice search: restore pill focus/keyboard on return only
+    // if it had focus when the mic was tapped.
+    private boolean restoreSearchFocusOnResume = false;
+    // Set when an app (or Private Space) is opened from a
+    // non-empty search: coming back to the app list (device
+    // Back, Recents, or closing Private Space) reopens the
+    // keyboard with the query intact (Zannan). Home navigation
+    // clears the search and cancels this; manual pager swipes
+    // never set or clear it.
+    private boolean reopenSearchKeyboardOnReturn = false;
+    // True once the keyboard has actually been seen open while
+    // search is focused, so an IME inset falling back to 0 can
+    // be told apart from the moments before it first opens:
+    // only the former is a user dismissal (which must also
+    // remove focus, at Zannan's request).
+    private boolean searchKeyboardSeenOpen = false;
+    // Private Space row is part of search results: shown when
+    // the query is empty or matches it, hidden otherwise.
+    private boolean showPrivateRow = true;
+    private int privateSearchTier = -1;
+    // App-list scroll position saved before leaving for another
+    // app / rebuilding, restored on return so a search (or the
+    // full list) comes back exactly where it was left instead
+    // of resetting to the top. Pending only until the user
+    // types, clears, or scrubs, which move the list themselves.
+    private int savedListIndex = -1;
+    private int savedListTopPx = 0;
+    private boolean listScrollRestorePending = false;
+    // Default-launcher settings round trip: refresh the
+    // Settings label on return, and only toast "now your
+    // default" if it actually changed during the trip.
+    private boolean defaultHomeCheckPending = false;
+    private boolean wasDefaultHomeBeforeCheck = false;
 
     // ------------------------------------------------------------ views
 
@@ -222,7 +280,7 @@ public class MainActivity extends Activity {
     private TextView weatherView;
     private TextView calendarView;
     private TextView setDefaultView;
-    private TextView deleteZoneView;
+    private View deleteZoneView;
     private FrameLayout tasksOverlay;
     private FrameLayout tasksContent;
     private LinearLayout homeAppsBox;
@@ -230,7 +288,109 @@ public class MainActivity extends Activity {
     private AppListAdapter appAdapter;
     private AlphabetIndexView alphabetView;
     private EditText searchView;
+    private LinearLayout searchPill;
+    private TextView searchClearView;
+    private int imeBottomPx = 0;
+    // IME inset as currently displayed. The system dispatches
+    // the FINAL ime inset in onApplyWindowInsets before the
+    // keyboard animation runs (edge-to-edge + adjustResize:
+    // the window itself does not resize), so applying it
+    // directly teleported the pill above the keyboard while
+    // the keyboard was still sliding up — the jump Zannan
+    // saw on Back return. The pill is instead positioned
+    // from this animated value, driven per-frame by the
+    // WindowInsetsAnimation callback (API 30+), with a
+    // manual animator fallback when no inset animation runs.
+    private int imeAnimatedPx = 0;
+    private boolean imeAnimationRunning = false;
+    private ValueAnimator pillInsetAnimator;
+    // Pill hold (v1.4.19): the v1.4.18 inset-animation ride
+    // still jumped on Zannan's device on Back return. The
+    // pill lowered to its resting place while the launched
+    // app was in front (onPause hides the keyboard, the IME
+    // inset falls to 0), was revealed at the bottom during
+    // the app-close transition, and only then rose again
+    // when the posted keyboard request landed -- and that
+    // rise is driven by whichever of the system inset
+    // animation / the 260ms fallback animator wins, neither
+    // synced to the app-close transition. So instead: when
+    // an app is opened from search with the keyboard up,
+    // the pill is PARKED at its above-keyboard height and
+    // stays there while away. On Back/Recents return it is
+    // already in its final position before the first frame;
+    // the keyboard slides up underneath it and the pill
+    // does not move at all. The hold releases when the
+    // keyboard has arrived (inset animation end / inset
+    // reaching the held height), when the user dismisses
+    // it after it opened, on Home navigation (pill glides
+    // back down), or via a settle timeout if the keyboard
+    // never opens, so it can never stick floating.
+    private boolean pillHoldActive = false;
+    private int pillHeldImePx = 0;
+    private boolean pillHoldSawImeOnReturn = false;
+    private final Runnable pillHoldSettle = new Runnable() {
+        @Override
+        public void run() {
+            if (pillHoldActive && imeBottomPx == 0) {
+                releasePillHold(true);
+            }
+        }
+    };
+    // Pill lift invariant (v1.4.20): Zannan's precise report
+    // on v1.4.19 was correct -> UP above correct -> back to
+    // correct on Back return: an overshoot, i.e. two lifts
+    // briefly added. Candidates in the v1.4.19 code, all
+    // closed by making applyPillTranslation() the single
+    // source of truth with a hard cap (effectiveImePx):
+    //  - onProgress used max(held, progress) with NO upper
+    //    clamp, so any transient progress/final inset above
+    //    the held height (keyboard taller for a frame,
+    //    suggestion strip, inset dispatched with extra
+    //    height) lifted the pill above its parked place,
+    //    then onEnd settled it back down.
+    //  - onImeInsetChanged could unpark immediately on the
+    //    final-inset dispatch (before onPrepare), removing
+    //    the parked clamp and racing the fallback animator
+    //    against the system inset animation.
+    //  - pillTranslationForIme used the LIVE safe-area
+    //    bottom as its base while the layout margin was
+    //    frozen at build time; if the safe bottom changed
+    //    while the keyboard opened, the difference was
+    //    added to the lift.
+    //  - adjustResize can shrink the root height as the
+    //    keyboard opens; a bottom-anchored pill then rises
+    //    with the layout AND with translationY (double
+    //    lift), settling back when the height restores.
+    // Now: while parked the effective IME is exactly the
+    // held height whatever progress/final/fallback report;
+    // while opening it is clamped to the final inset; the
+    // translation base is the frozen layout margin; and
+    // root-height shrink is compensated in translationY.
+    // No event order can push the pill above its final
+    // above-keyboard position.
+    private int pillBaseMarginPx = 0;
+    private int pillRootFullHeightPx = 0;
+    private final Runnable pillHoldFallbackCheck = new Runnable() {
+        @Override
+        public void run() {
+            // No inset animation ran (API < 30, or the inset
+            // changed while paused): the keyboard is already
+            // up under the parked pill, so unpark with a
+            // glide to the real inset. If an animation is
+            // running, its onEnd unparks instead.
+            if (pillHoldActive && imeBottomPx > 0
+                    && !imeAnimationRunning) {
+                unparkPillGlideToFinal();
+            }
+        }
+    };
     private TextView charBubble;
+    // Alphabet scrub state (reference: isScrolling + visibleSection
+    // shared values dim non-section app rows to 0.1 while scrubbing).
+    private boolean scrubbing = false;
+    private String scrubSection = null;
+    private float scrubDim = 0f; // 0 = no dim, 1 = full dim
+    private ValueAnimator scrubDimAnimator;
 
     private FrameLayout settingsOverlay;
     private FrameLayout settingsContent;
@@ -245,6 +405,12 @@ public class MainActivity extends Activity {
 
     private FrameLayout menuOverlay;
     private boolean menuOpen = false;
+
+    // True between onResume and onPause. Delayed gesture actions
+    // (long-press -> Settings) must never fire while another app
+    // is in front, or the overlay would be waiting on return.
+    private boolean resumed = false;
+    private Runnable activeLongPress;
 
     // ------------------------------------------------------------ receivers
 
@@ -265,6 +431,33 @@ public class MainActivity extends Activity {
     private final BroadcastReceiver profileReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
+            String action = intent.getAction();
+            boolean available = "android.intent.action.PROFILE_AVAILABLE"
+                    .equals(action)
+                    || Intent.ACTION_MANAGED_PROFILE_AVAILABLE.equals(action);
+            boolean unavailable = "android.intent.action.PROFILE_UNAVAILABLE"
+                    .equals(action)
+                    || Intent.ACTION_MANAGED_PROFILE_UNAVAILABLE.equals(action);
+            if (!available && !unavailable) return;
+            // PROFILE_AVAILABLE/UNAVAILABLE are the Private Space
+            // broadcasts; EXTRA_USER identifies the private profile
+            // even while locked/hidden from enumeration.
+            if ("android.intent.action.PROFILE_AVAILABLE".equals(action)
+                    || "android.intent.action.PROFILE_UNAVAILABLE"
+                            .equals(action)) {
+                try {
+                    Object extra = intent.getParcelableExtra(
+                            "android.intent.extra.USER");
+                    if (extra instanceof UserHandle) {
+                        privateHandle = (UserHandle) extra;
+                    }
+                } catch (Throwable ignored) { }
+            }
+            if (unavailable && privateContent != null) {
+                // Locked (by us, system, or auto-lock): no private
+                // names may stay in the UI.
+                privateContent.removeAllViews();
+            }
             if (privateOpen) refreshPrivateSpace();
         }
     };
@@ -294,18 +487,22 @@ public class MainActivity extends Activity {
         pkg.addAction(Intent.ACTION_PACKAGE_CHANGED);
         pkg.addDataScheme("package");
         registerReceiver(packageReceiver, pkg);
-        if (Build.VERSION.SDK_INT >= 35) {
-            IntentFilter prof = new IntentFilter();
-            prof.addAction("android.intent.action.PROFILE_AVAILABLE");
-            prof.addAction("android.intent.action.PROFILE_UNAVAILABLE");
-            registerReceiver(profileReceiver, prof);
-        }
+        // String literals: PROFILE_* constants are API 35, we
+        // compile against SDK 34. Managed-profile actions cover
+        // the same quiet-mode change on the work-profile path.
+        IntentFilter prof = new IntentFilter();
+        prof.addAction("android.intent.action.PROFILE_AVAILABLE");
+        prof.addAction("android.intent.action.PROFILE_UNAVAILABLE");
+        prof.addAction(Intent.ACTION_MANAGED_PROFILE_AVAILABLE);
+        prof.addAction(Intent.ACTION_MANAGED_PROFILE_UNAVAILABLE);
+        registerReceiver(profileReceiver, prof);
         refreshApps(true);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
         applySystemBars();
         updateClock();
         mainHandler.removeCallbacks(clockTick);
@@ -324,12 +521,87 @@ public class MainActivity extends Activity {
                     isDefaultHome() ? View.GONE : View.VISIBLE);
         }
         if (privateOpen) refreshPrivateSpace();
+        // Returning from an app launched from search: query,
+        // results and scroll are still there, alphabet hidden
+        // while a query is present, and the keyboard reopens
+        // focused at the end of the query (Zannan). Home
+        // navigation cleared the query + this flag in
+        // onNewIntent before onResume, so it cannot fire then.
+        updateAlphabetVisibility();
+        if (pillHoldActive) {
+            // Back/Recents return with the pill parked: it is
+            // already at its final height, so nothing moves
+            // while the keyboard slides up underneath it.
+            pillHoldSawImeOnReturn = imeBottomPx > 0;
+            applyPillTranslation();
+        }
+        if (listScrollRestorePending) {
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() { restoreListScroll(); }
+            });
+        }
+        if (defaultHomeCheckPending) {
+            // Returned from Android's Home app settings via
+            // Home (no activity result) rather than Back.
+            finishDefaultHomeCheck();
+        }
+        if (pendingInsetRebuild && imeBottomPx == 0
+                && (searchView == null || !searchView.hasFocus())) {
+            pendingInsetRebuild = false;
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    rebuildUI();
+                    // Reopen after the rebuild so it cannot
+                    // recreate the field and drop the keyboard.
+                    maybeReopenSearchKeyboard();
+                }
+            });
+        } else if (reopenSearchKeyboardOnReturn) {
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() { maybeReopenSearchKeyboard(); }
+            });
+        }
+        if (restoreSearchFocusOnResume) {
+            restoreSearchFocusOnResume = false;
+            // Post so the window has focus again before the
+            // keyboard is asked to show.
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() { focusSearch(); }
+            });
+        }
     }
 
     @Override
     protected void onPause() {
         super.onPause();
+        resumed = false;
         mainHandler.removeCallbacks(clockTick);
+        // A long-press started just before switching away must not
+        // open Settings while another app is in front.
+        if (activeLongPress != null) {
+            mainHandler.removeCallbacks(activeLongPress);
+            activeLongPress = null;
+        }
+        // Never leave the alphabet scrub half-on (dimmed rows /
+        // black bubble) waiting when returning from another app.
+        forceEndScrub();
+        saveListScroll();
+        // Search text is kept; focus/keyboard close while
+        // away. They reopen on return only when an app was
+        // opened from search (reopenSearchKeyboardOnReturn)
+        // or voice search restores them explicitly. Home
+        // navigation clears the search before onResume.
+        // Park the pill first so hiding the keyboard does
+        // not lower it while away (see pillHoldActive).
+        if (reopenSearchKeyboardOnReturn
+                || restoreSearchFocusOnResume) {
+            armPillHold();
+        }
+        hideSearchKeyboard(true);
     }
 
     @Override
@@ -337,33 +609,119 @@ public class MainActivity extends Activity {
         super.onDestroy();
         try { unregisterReceiver(batteryReceiver); } catch (Exception ignored) { }
         try { unregisterReceiver(packageReceiver); } catch (Exception ignored) { }
-        if (Build.VERSION.SDK_INT >= 35) {
-            try { unregisterReceiver(profileReceiver); } catch (Exception ignored) { }
-        }
+        try { unregisterReceiver(profileReceiver); } catch (Exception ignored) { }
     }
 
     /**
-     * Home press: reference onNewIntent emits onHomePress; JS only
-     * returns the pager to page 0 when the current route is the home
-     * screen. Settings/Tasks routes and search text are left as-is.
+     * Home press: reference onNewIntent emits onHomePress and two
+     * JS handlers run. App level: if the current route is not
+     * 'Home' and navigation can go back, goBack() — so pressing
+     * Home (or returning via the Home gesture) while Settings or
+     * Tasks is open closes that route, one level, instead of
+     * leaving it waiting on return. Home-screen level: if the
+     * route is the home screen and the pager is on page 1,
+     * setPage(0). On top of that (Zannan, v1.4.17): going
+     * back using Home clears the search — query, results and
+     * scroll reset, alphabet returns, keyboard closed. A
+     * manual pager swipe to the home page does NOT clear it;
+     * only Home navigation does.
      */
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        if (!settingsOpen && !tasksOpen && !privateOpen && !menuOpen
-                && pager != null && pager.page == 1) {
+        if (intent == null
+                || intent.hasCategory(Intent.CATEGORY_HOME)) {
+            clearSearchForHome();
+        }
+        if (settingsOpen) {
+            if (menuOpen) closeMenu();
+            settingsBack();
+        } else if (tasksOpen) {
+            closeTasks();
+        } else if (privateOpen) {
+            if (menuOpen) closeMenu();
+            closePrivateSpace();
+        } else if (pager != null && pager.page == 1) {
             pager.goToPage(0, true);
         }
     }
 
     @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        // Back/Recents return: onResume can run before the
+        // window actually has focus, and showSoftInput then
+        // would be dropped. Retry here once it does.
+        if (hasFocus && reopenSearchKeyboardOnReturn) {
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() { maybeReopenSearchKeyboard(); }
+            });
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode,
+                                    Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_HOME_SETTINGS) {
+            // Back from Android's Home app settings.
+            finishDefaultHomeCheck();
+        }
+        if (requestCode == REQ_VOICE) {
+            boolean filled = false;
+            if (resultCode == RESULT_OK && data != null) {
+                java.util.ArrayList<String> results =
+                        data.getStringArrayListExtra(
+                                RecognizerIntent.EXTRA_RESULTS);
+                if (results != null && !results.isEmpty()
+                        && results.get(0) != null
+                        && !results.get(0).trim().isEmpty()) {
+                    searchQuery = results.get(0).trim();
+                    if (searchView != null) {
+                        searchView.setText(searchQuery);
+                        searchView.setSelection(searchQuery.length());
+                    }
+                    refreshVisibleApps();
+                    updateAlphabetVisibility();
+                    filled = true;
+                }
+            }
+            // A filled query always lands focused so he can edit
+            // it; a cancel restores focus only if the pill had
+            // it when the mic was tapped. Deferred to onResume,
+            // when the window has focus again.
+            if (filled || restoreSearchFocusOnResume) {
+                restoreSearchFocusOnResume = true;
+            }
+        }
+    }
+
+    @Override
     public void onBackPressed() {
+        // Back with the keyboard open dismisses it and removes
+        // search focus (usually the IME consumes Back itself
+        // and the inset-to-0 path clears focus; this covers
+        // devices/gestures where it reaches the activity).
+        if (imeBottomPx > 0 && searchView != null
+                && searchView.hasFocus()) {
+            hideSearchKeyboard(true);
+            updateAlphabetVisibility();
+            return;
+        }
         if (menuOpen) { closeMenu(); return; }
         if (tasksOpen) { closeTasks(); return; }
         if (privateOpen) { closePrivateSpace(); return; }
         if (settingsOpen) { settingsBack(); return; }
-        if (pager != null && pager.page == 1) { pager.goToPage(0, true); return; }
+        if (pager != null && pager.page == 1) {
+            // Back to the home page is not the Home button:
+            // query stays, keyboard stays closed; swiping back
+            // to the list does not reopen it. Only returning
+            // from an app opened from search does.
+            pager.goToPage(0, true);
+            return;
+        }
         // On the home page, Back does nothing (launcher behaviour).
     }
 
@@ -386,7 +744,17 @@ public class MainActivity extends Activity {
         showClock = prefs.getBoolean(KEY_SHOW_CLOCK, true);
         showDate = prefs.getBoolean(KEY_SHOW_DATE, true);
         showStatusBar = prefs.getBoolean(KEY_SHOW_STATUS_BAR, false);
-        showSearchBar = prefs.getBoolean(KEY_SHOW_SEARCH, false);
+        if (!prefs.contains(KEY_SEARCH_PILL)) {
+            // v1.4.13: Zannan asked for the bottom search pill,
+            // so turn search on once even if the old top bar
+            // was saved off. The Launcher Preferences toggle
+            // still hides it afterwards.
+            showSearchBar = true;
+            prefs.edit().putBoolean(KEY_SHOW_SEARCH, true)
+                    .putBoolean(KEY_SEARCH_PILL, true).apply();
+        } else {
+            showSearchBar = prefs.getBoolean(KEY_SHOW_SEARCH, true);
+        }
         showAlphabet = prefs.getBoolean(KEY_SHOW_ALPHABET, true);
         showSettingsButton = prefs.getBoolean(KEY_SHOW_SETTINGS_BUTTON, false);
         showDayProgress = prefs.getBoolean(KEY_SHOW_DAY_PROGRESS, false);
@@ -547,9 +915,20 @@ public class MainActivity extends Activity {
 
     private void applySystemBars() {
         Window window = getWindow();
+        // Window background must follow the theme, not stay the
+        // style's fixed black: during a theme-change rebuild the
+        // new content tree is swapped in before its first draw,
+        // and any frame in between showed that black window
+        // background while the navigation bar (set here) had
+        // already changed colour — the bottom safe area changed
+        // first, then a black flash, then the screen. With the
+        // window/decor background in the theme colour, bars and
+        // screen can only ever show the same colour.
+        window.setBackgroundDrawable(new ColorDrawable(bgColor()));
         window.setStatusBarColor(bgColor());
         window.setNavigationBarColor(bgColor());
         View decor = window.getDecorView();
+        decor.setBackgroundColor(bgColor());
         // Edge-to-edge, like the reference's fullscreen window: the
         // root starts at the physical screen top and the home
         // column applies the safe-area inset exactly once. With
@@ -586,11 +965,22 @@ public class MainActivity extends Activity {
 
     /** Rebuild every screen after a theme/font/size change. */
     private void rebuildUI() {
+        saveListScroll();
         int page = pager != null ? pager.page : 0;
         boolean wasSettings = settingsOpen;
         List<String> stackCopy = new ArrayList<String>(settingsStack);
         boolean wasPrivate = privateOpen;
         boolean wasTasks = tasksOpen;
+        // A rebuild recreates the search EditText; without this,
+        // any rebuild while typing (insets, package change)
+        // silently drops focus, cursor and keyboard.
+        final boolean searchWasFocused = searchView != null
+                && searchView.hasFocus();
+        final boolean imeWasOpen = imeBottomPx > 0;
+        final int selStart = searchWasFocused
+                ? searchView.getSelectionStart() : -1;
+        final int selEnd = searchWasFocused
+                ? searchView.getSelectionEnd() : -1;
         buildUI();
         if (wasTasks) openTasks();
         if (pager != null) pager.goToPage(page, false);
@@ -607,18 +997,80 @@ public class MainActivity extends Activity {
             refreshPrivateSpace();
         }
         refreshVisibleApps();
+        restoreListScroll();
         refreshHomeApps();
         updateClock();
         Intent sticky = registerReceiver(null,
                 new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         if (sticky != null) updateBattery(sticky);
+        if (searchWasFocused && page == 1 && !wasSettings
+                && !wasPrivate && !wasTasks && searchView != null) {
+            final EditText restored = searchView;
+            restored.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (searchView != restored) return;
+                    if (settingsOpen || privateOpen || tasksOpen) return;
+                    if (pager != null && pager.page != 1) return;
+                    restored.requestFocus();
+                    int len = restored.getText() == null ? 0
+                            : restored.getText().length();
+                    int start = selStart < 0 ? len
+                            : Math.min(selStart, len);
+                    int end = selEnd < 0 ? len
+                            : Math.min(selEnd, len);
+                    try {
+                        restored.setSelection(
+                                Math.min(start, end),
+                                Math.max(start, end));
+                    } catch (Exception ignored) { }
+                    if (imeWasOpen) focusSearch();
+                }
+            });
+        }
+        updateSearchPillVisibility();
     }
 
     // ============================================================ build UI
 
     private void buildUI() {
+        // A rebuild must not inherit a live scrub (dimmed rows /
+        // bubble) from the discarded views.
+        forceEndScrub();
+        appliedInsetTopPx = insetTopPx;
+        appliedInsetBottomPx = insetBottomPx;
+        appliedSafeTopPx = safeInsetTopPx;
+        appliedSafeBottomPx = safeInsetBottomPx;
+        appliedSafeLeftPx = safeInsetLeftPx;
+        appliedSafeRightPx = safeInsetRightPx;
+        pendingInsetRebuild = false;
         root = new FrameLayout(this);
         root.setBackgroundColor(bgColor());
+        // If adjustResize shrinks the root as the keyboard
+        // opens, the bottom-anchored pill would rise with
+        // the layout on top of its translationY lift (the
+        // v1.4.19 overshoot). Track the full height and
+        // re-apply the translation on every height change
+        // so applyPillTranslation can compensate the shrink
+        // in the same frame it happens.
+        root.addOnLayoutChangeListener(
+                new View.OnLayoutChangeListener() {
+                    @Override
+                    public void onLayoutChange(View v, int left,
+                            int top, int right, int bottom,
+                            int oldLeft, int oldTop,
+                            int oldRight, int oldBottom) {
+                        int height = bottom - top;
+                        if (height <= 0
+                                || height == oldBottom - oldTop) {
+                            return;
+                        }
+                        if (imeBottomPx == 0 && !pillHoldActive) {
+                            pillRootFullHeightPx = height;
+                        }
+                        applyPillTranslation();
+                    }
+                });
 
         pager = new PagerLayout(this);
         homePage = buildHomePage();
@@ -633,6 +1085,56 @@ public class MainActivity extends Activity {
         root.addView(pager, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // ONE fixed search pill shared by home and app list
+        // (Zannan): a root overlay above the pager, so it does
+        // not slide with either page and sits in exactly the
+        // same place on both screens, mid-swipe included.
+        // ~65% of screen width, 44dp tall, 36dp above the nav
+        // inset; the keyboard raises it via translationY
+        // (see imeAnimatedPx), never via layout margin.
+        // Overlays below are added after it and hide it while
+        // open (updateSearchPillVisibility).
+        if (pillInsetAnimator != null) {
+            pillInsetAnimator.cancel();
+            pillInsetAnimator = null;
+        }
+        imeAnimationRunning = false;
+        // A rebuild must not drop a parked pill back to the
+        // resting place (that was a teleport on return).
+        imeAnimatedPx = pillHoldActive
+                ? pillHeldImePx : imeBottomPx;
+        if (showSearchBar) {
+            searchPill = buildSearchPill();
+            FrameLayout.LayoutParams pillParams =
+                    new FrameLayout.LayoutParams(
+                            Math.round(getResources()
+                                    .getDisplayMetrics().widthPixels
+                                    * 0.648f),
+                            dp(44));
+            pillParams.gravity = Gravity.BOTTOM
+                    | Gravity.CENTER_HORIZONTAL;
+            pillParams.bottomMargin = safeBottomPx() + dp(36);
+            // Freeze the translation base to this exact
+            // margin: using the live safe-area bottom later
+            // would add any safe-inset change during the
+            // keyboard animation to the lift (overshoot).
+            pillBaseMarginPx = pillParams.bottomMargin;
+            root.addView(searchPill, pillParams);
+            // Through the single clamped path (incl. root
+            // shrink compensation), never a direct set.
+            applyPillTranslation();
+        } else {
+            searchPill = null;
+            searchView = null;
+            searchClearView = null;
+        }
+
+        // Scrub letter bubble above the pill (it follows the
+        // finger, which can drag down over the pill's area);
+        // only ever visible while scrubbing on the list page.
+        charBubble = buildCharBubble();
+        root.addView(charBubble, charBubbleParams());
 
         settingsOverlay = new FrameLayout(this);
         settingsOverlay.setBackgroundColor(bgColor());
@@ -713,18 +1215,93 @@ public class MainActivity extends Activity {
                                                     .displayCutout()
                                             | WindowInsets.Type
                                                     .navigationBars());
-                            if (top != insetTopPx
-                                    || bars.bottom != insetBottomPx
-                                    || safe.top != safeInsetTopPx
-                                    || safe.bottom != safeInsetBottomPx
-                                    || safe.left != safeInsetLeftPx
-                                    || safe.right != safeInsetRightPx) {
-                                insetTopPx = top;
-                                insetBottomPx = bars.bottom;
-                                safeInsetTopPx = safe.top;
-                                safeInsetBottomPx = safe.bottom;
-                                safeInsetLeftPx = safe.left;
-                                safeInsetRightPx = safe.right;
+                            // IME inset moves only the search pill
+                            // (and alphabet band reserve) — never
+                            // rebuild for it, or focus/keyboard
+                            // would be lost while typing.
+                            int ime = insets.getInsets(
+                                    WindowInsets.Type.ime()).bottom;
+                            if (ime != imeBottomPx) {
+                                boolean imeDismissed =
+                                        imeBottomPx > 0 && ime == 0;
+                                imeBottomPx = ime;
+                                if (ime > 0 && pillHoldActive
+                                        && resumed) {
+                                    pillHoldSawImeOnReturn = true;
+                                }
+                                if (imeDismissed && pillHoldActive
+                                        && resumed
+                                        && pillHoldSawImeOnReturn) {
+                                    // Keyboard opened on return
+                                    // and the user dismissed it:
+                                    // unpark and glide down with
+                                    // it. (The launch-time hide
+                                    // also reaches ime==0, but
+                                    // before any return, so
+                                    // pillHoldSawImeOnReturn is
+                                    // still false and the pill
+                                    // stays parked.)
+                                    releasePillHold(true);
+                                }
+                                if (ime > 0 && searchView != null
+                                        && searchView.hasFocus()) {
+                                    searchKeyboardSeenOpen = true;
+                                } else if (imeDismissed
+                                        && searchKeyboardSeenOpen
+                                        && searchView != null
+                                        && searchView.hasFocus()) {
+                                    // User dismissed the keyboard
+                                    // (back, swipe-down, hide key):
+                                    // focus goes with it, so the
+                                    // cursor does not sit in the
+                                    // pill. Search text is kept.
+                                    // Programmatic hides already
+                                    // clear focus themselves, and
+                                    // the opening animation never
+                                    // passes through 0 after being
+                                    // seen open, so this cannot
+                                    // fire mid-open.
+                                    searchKeyboardSeenOpen = false;
+                                    searchView.clearFocus();
+                                }
+                                // While parked with no keyboard
+                                // yet, the inset falling to 0
+                                // must not lower the pill.
+                                if (!(pillHoldActive && ime == 0
+                                        && !pillHoldSawImeOnReturn)) {
+                                    onImeInsetChanged();
+                                }
+                            }
+                            insetTopPx = top;
+                            insetBottomPx = bars.bottom;
+                            safeInsetTopPx = safe.top;
+                            safeInsetBottomPx = safe.bottom;
+                            safeInsetLeftPx = safe.left;
+                            safeInsetRightPx = safe.right;
+                            boolean differsFromApplied =
+                                    top != appliedInsetTopPx
+                                    || bars.bottom
+                                            != appliedInsetBottomPx
+                                    || safe.top != appliedSafeTopPx
+                                    || safe.bottom
+                                            != appliedSafeBottomPx
+                                    || safe.left != appliedSafeLeftPx
+                                    || safe.right
+                                            != appliedSafeRightPx;
+                            if (!differsFromApplied) {
+                                // Transient inset change (e.g.
+                                // while the keyboard was open)
+                                // has settled back: no rebuild.
+                                pendingInsetRebuild = false;
+                            } else if (ime > 0 || (searchView != null
+                                    && searchView.hasFocus())) {
+                                // Never rebuild under a live
+                                // keyboard/focused search: that
+                                // recreates the EditText and
+                                // drops focus + keyboard.
+                                pendingInsetRebuild = true;
+                            } else {
+                                pendingInsetRebuild = false;
                                 mainHandler.post(new Runnable() {
                                     @Override
                                     public void run() { rebuildUI(); }
@@ -733,9 +1310,146 @@ public class MainActivity extends Activity {
                             return insets;
                         }
                     });
+            // Per-frame IME inset while the keyboard slides,
+            // so the pill rides exactly with it instead of
+            // jumping to the final position dispatched above.
+            root.setWindowInsetsAnimationCallback(
+                    new WindowInsetsAnimation.Callback(
+                            WindowInsetsAnimation.Callback
+                                    .DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                        @Override
+                        public void onPrepare(
+                                WindowInsetsAnimation animation) {
+                            if ((animation.getTypeMask()
+                                    & WindowInsets.Type.ime()) != 0) {
+                                imeAnimationRunning = true;
+                                if (pillInsetAnimator != null) {
+                                    pillInsetAnimator.cancel();
+                                    pillInsetAnimator = null;
+                                }
+                            }
+                        }
+
+                        @Override
+                        public WindowInsets onProgress(
+                                WindowInsets insets,
+                                List<WindowInsetsAnimation> running) {
+                            imeAnimatedPx = insets.getInsets(
+                                    WindowInsets.Type.ime()).bottom;
+                            // Parked pill: effectiveImePx()
+                            // pins the lift to exactly the
+                            // held height, so the returning
+                            // keyboard can neither drag the
+                            // pill down nor push it above its
+                            // parked place (v1.4.19 used
+                            // max(held, progress) with no
+                            // upper clamp: the overshoot).
+                            applyPillTranslation();
+                            return insets;
+                        }
+
+                        @Override
+                        public void onEnd(
+                                WindowInsetsAnimation animation) {
+                            if ((animation.getTypeMask()
+                                    & WindowInsets.Type.ime()) != 0) {
+                                imeAnimationRunning = false;
+                                if (pillHoldActive
+                                        && imeBottomPx > 0) {
+                                    // Keyboard has arrived under
+                                    // the parked pill: unpark and
+                                    // glide from the held height
+                                    // to the real inset, so even
+                                    // a keyboard-height change
+                                    // cannot step the pill.
+                                    unparkPillGlideToFinal();
+                                } else {
+                                    imeAnimatedPx = pillHoldActive
+                                            ? pillHeldImePx
+                                            : imeBottomPx;
+                                    applyPillTranslation();
+                                }
+                            }
+                        }
+                    });
+        }
+        // Bars + window background first, then swap content, in
+        // the same main-thread pass: SystemUI and the content
+        // tree present the new theme in the same frame instead
+        // of the navigation bar changing ahead of the screen.
+        // Pre-measuring/laying out the new root at the decor
+        // size means its first draw is complete, not a blank
+        // (window-background) frame while layout catches up.
+        applySystemBars();
+        View decor = getWindow().getDecorView();
+        if (decor.getWidth() > 0 && decor.getHeight() > 0) {
+            int wSpec = View.MeasureSpec.makeMeasureSpec(
+                    decor.getWidth(), View.MeasureSpec.EXACTLY);
+            int hSpec = View.MeasureSpec.makeMeasureSpec(
+                    decor.getHeight(), View.MeasureSpec.EXACTLY);
+            root.measure(wSpec, hSpec);
+            root.layout(0, 0, decor.getWidth(), decor.getHeight());
+        }
+        updateSearchPillVisibility();
+        // Header texts/visibility synchronously, before the
+        // first frame: the year-progress row used to be built
+        // visible with only its dismiss "x" showing (text
+        // empty / widget off / dismissed) until the next
+        // updateDayYearProgress() -- onResume or the 6s clock
+        // tick -- hid it, which is the stray X Zannan saw
+        // under the time after theme/settings changes,
+        // restart and launcher switches. Clock/date likewise
+        // must never start empty.
+        updateClock();
+        updateDayYearProgress();
+        applyCachedCalendarText();
+        if (weatherView != null && showWeather
+                && !weatherText.isEmpty()) {
+            weatherView.setText(weatherText);
+            weatherView.setVisibility(View.VISIBLE);
         }
         setContentView(root);
-        applySystemBars();
+    }
+
+    /** Scrub letter bubble: 60dp dark circle, bold white 22sp. */
+    private TextView buildCharBubble() {
+        TextView bubble = new TextView(this);
+        bubble.setGravity(Gravity.CENTER);
+        bubble.setTextColor(Color.WHITE);
+        bubble.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f);
+        bubble.setTypeface(typeface(), Typeface.BOLD);
+        bubble.setPadding(dp(10), 0, 0, 0);
+        GradientDrawable bubbleBg = new GradientDrawable();
+        bubbleBg.setShape(GradientDrawable.OVAL);
+        bubbleBg.setColor(Color.rgb(18, 18, 18));
+        bubble.setBackground(bubbleBg);
+        bubble.setClickable(false);
+        bubble.setFocusable(false);
+        bubble.setVisibility(View.GONE);
+        return bubble;
+    }
+
+    private FrameLayout.LayoutParams charBubbleParams() {
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                dp(60), dp(60));
+        params.gravity = Gravity.RIGHT | Gravity.TOP;
+        params.rightMargin = dp(56);
+        return params;
+    }
+
+    /**
+     * The one shared pill never floats over an overlay
+     * (Settings / Tasks / Private Space / long-press menu)
+     * or over the favourite drag-to-delete zone; it returns
+     * as soon as they close.
+     */
+    private void updateSearchPillVisibility() {
+        if (searchPill == null) return;
+        boolean show = showSearchBar && !settingsOpen
+                && !privateOpen && !tasksOpen && !menuOpen
+                && !homeDragActive;
+        searchPill.setVisibility(
+                show ? View.VISIBLE : View.GONE);
     }
 
     // ------------------------------------------------------------ home page
@@ -801,6 +1515,11 @@ public class MainActivity extends Activity {
             public void onClick(View v) { dismissYearProgress(); }
         });
         yearRow.addView(yearDismiss, wrap());
+        // Correct from the first frame, not only after the
+        // next updateDayYearProgress(): a visible row with
+        // the text GONE shows just the dismiss "x".
+        yearRow.setVisibility(yearProgressVisible()
+                ? View.VISIBLE : View.GONE);
         yearProgressRow = yearRow;
         header.addView(yearRow, wrap());
         dayProgressView = widgetText(12f, showDayProgress);
@@ -860,7 +1579,7 @@ public class MainActivity extends Activity {
         attachPressFade(setDefaultView);
         setDefaultView.setOnClickListener(new View.OnClickListener() {
             @Override
-            public void onClick(View v) { requestDefaultHome(); }
+            public void onClick(View v) { openDefaultLauncherSettings(); }
         });
         header.addView(setDefaultView, wrap());
         View.OnLongClickListener widgetLongPress =
@@ -896,6 +1615,12 @@ public class MainActivity extends Activity {
         homeAppsBox = new LinearLayout(this);
         homeAppsBox.setOrientation(LinearLayout.VERTICAL);
         homeAppsBox.setGravity(Gravity.CENTER_VERTICAL);
+        // Equal top/bottom padding when the fixed pill is
+        // shown: the centred favourites (Calls/Tasks) stay
+        // exactly where they were, but a long favourites list
+        // can scroll its last row clear above the pill.
+        int favPad = showSearchBar ? dp(84) : 0;
+        homeAppsBox.setPadding(0, favPad, 0, favPad);
         scroll.addView(homeAppsBox, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -920,20 +1645,21 @@ public class MainActivity extends Activity {
                     new LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.WRAP_CONTENT,
                             ViewGroup.LayoutParams.WRAP_CONTENT);
+            // With the fixed pill shown, the footer dots sit
+            // above it instead of partly behind its left edge.
             dotsParams.setMargins(dp(26) + dp(8), dp(8), dp(8),
-                    dp(5) + dp(8));
+                    showSearchBar ? dp(88) : dp(5) + dp(8));
             column.addView(dots, dotsParams);
         }
 
         // Drag-to-delete target, shown only while dragging a
         // favourite (reference delete icon size 30, padding 20).
-        deleteZoneView = makeText("\uD83D\uDDD1", 30f, fgColor());
-        deleteZoneView.setPadding(dp(20), dp(20), dp(20), dp(20));
+        deleteZoneView = new IconView(this, IconView.DELETE,
+                fgColor(), dp(30), false);
         deleteZoneView.setContentDescription("Remove from favourites");
         deleteZoneView.setVisibility(View.GONE);
         FrameLayout.LayoutParams deleteParams = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
+                dp(70), dp(80));
         deleteParams.gravity = Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM;
         deleteParams.bottomMargin = navBarHeightPx() + dp(10);
         page.addView(deleteZoneView, deleteParams);
@@ -982,6 +1708,7 @@ public class MainActivity extends Activity {
                     if (tracker != null) tracker.recycle();
                     tracker = VelocityTracker.obtain();
                     tracker.addMovement(event);
+                    activeLongPress = longPress;
                     mainHandler.postDelayed(longPress, 700L);
                 } else if (action == MotionEvent.ACTION_MOVE) {
                     if (tracker != null) tracker.addMovement(event);
@@ -1041,6 +1768,7 @@ public class MainActivity extends Activity {
     }
 
     private void openSettingsFromGesture() {
+        if (!resumed) return;
         if (root != null) {
             root.performHapticFeedback(
                     android.view.HapticFeedbackConstants.CLOCK_TICK);
@@ -1095,9 +1823,666 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------------ app list page
 
+    /**
+     * Top padding so the first app's glyph top sits ~14dp below
+     * the home clock's glyph top (Zannan: app-list top a little
+     * higher like the home top widget, then "make slight lower"
+     * than flush with the clock in v1.4.8; still ~32dp higher
+     * than the original 89dp-padding position).
+     * section a little higher, like the home top widget; the
+     * reference list genuinely starts lower — header margin 100
+     * with initial offset 100, first row top at 100dp — so this
+     * is a deliberate deviation from Indistract).
+     *
+     * Clock glyph top = safeTop + widget padding 5 + cap offset
+     * in its 25sp line box. Row glyph offset = centred line box
+     * in the (primarySp + 30)dp row + cap offset. Cap height is
+     * approximated as 0.71em (Roboto digits/caps). Because both
+     * sides use safeTopPx(), alignment holds with the status
+     * bar hidden (cutout inset) or shown (status-bar inset),
+     * and the Paint metrics track font choice/size.
+     */
+    private int appListTopPaddingPx() {
+        Paint paint = new Paint();
+        paint.setTypeface(typeface());
+        float clockPx = TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_SP, 25f,
+                getResources().getDisplayMetrics());
+        paint.setTextSize(clockPx);
+        Paint.FontMetrics clockFm = paint.getFontMetrics();
+        float clockGlyphTop = safeTopPx() + dp(5)
+                - clockFm.top - 0.71f * clockPx;
+        float rowPx = TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_SP, primarySp(),
+                getResources().getDisplayMetrics());
+        paint.setTextSize(rowPx);
+        Paint.FontMetrics rowFm = paint.getFontMetrics();
+        float rowLineHeight = rowFm.bottom - rowFm.top;
+        float rowGlyphOffset = (dp(primarySp() + 30f) - rowLineHeight) / 2f
+                - rowFm.top - 0.71f * rowPx;
+        // Never negative: with no cutout and the status bar
+        // hidden, safeTop is 0 and the row simply starts at the
+        // screen top, glyph a few dp below the clock glyph.
+        return Math.max(0, Math.round(clockGlyphTop - rowGlyphOffset))
+                + dp(14);
+    }
+
+    /** Colour a blended t (0..1) toward colour b. */
+    private int blendColor(int a, int b, float t) {
+        return Color.rgb(
+                Math.round(Color.red(a) + (Color.red(b) - Color.red(a)) * t),
+                Math.round(Color.green(a)
+                        + (Color.green(b) - Color.green(a)) * t),
+                Math.round(Color.blue(a)
+                        + (Color.blue(b) - Color.blue(a)) * t));
+    }
+
+    /**
+     * Search pill surface, measured from Zannan's screenshot:
+     * fill ~#202022 on black. Dark themes lighten the background
+     * 13% toward white (Black -> #212121); light themes darken
+     * it 7% toward black (White -> #EDEDED).
+     */
+    private int searchPillColor() {
+        return lightBars()
+                ? blendColor(bgColor(), Color.BLACK, 0.07f)
+                : blendColor(bgColor(), Color.WHITE, 0.13f);
+    }
+
+    /** Hint/icon grey: foreground 45% toward background
+     *  (Black theme #8C8C8C; screenshot hint ~#969699). */
+    private int searchHintColor() {
+        return blendColor(fgColor(), bgColor(), 0.45f);
+    }
+
+    /**
+     * Pill resting place: 36dp above the nav/gesture inset
+     * (raised a little from the bottom at Zannan's request),
+     * or 12dp above the keyboard when it is open. The layout
+     * margin never changes; the keyboard lift is a
+     * translationY from the animated IME inset, so the pill
+     * glides with the keyboard in one continuous motion.
+     */
+    private float pillTranslationForIme(int imePx) {
+        // Frozen base = the pill's actual layout margin.
+        // The live safe-area bottom can change while the
+        // keyboard opens; using it here added that change
+        // to the lift on top of the frozen margin.
+        int base = pillBaseMarginPx > 0
+                ? pillBaseMarginPx : safeBottomPx() + dp(36);
+        int target = Math.max(base, imePx + dp(12));
+        return -(target - base);
+    }
+
+    /**
+     * The one IME value the pill (and alphabet band) may be
+     * positioned from, hard-capped so no event order can
+     * lift the pill above its final above-keyboard place:
+     * parked -> exactly the held height, whatever progress,
+     * final dispatch or fallback animator report; opening /
+     * open -> at most the final inset; dismissing (final
+     * inset already 0) -> the descending animated value.
+     */
+    private int effectiveImePx() {
+        int ime;
+        if (pillHoldActive) {
+            ime = pillHeldImePx;
+        } else if (imeBottomPx > 0) {
+            ime = Math.min(imeAnimatedPx, imeBottomPx);
+        } else {
+            ime = imeAnimatedPx;
+        }
+        return Math.max(0, ime);
+    }
+
+    private void applyPillTranslation() {
+        int effective = effectiveImePx();
+        if (searchPill != null) {
+            float translation =
+                    pillTranslationForIme(effective);
+            // adjustResize root shrink: the bottom-anchored
+            // layout already rose by the shrink, so give
+            // that much translation back instead of lifting
+            // twice. Capped at the IME height: only
+            // keyboard-caused shrink is compensated.
+            if (root != null && pillRootFullHeightPx > 0
+                    && root.getHeight() > 0
+                    && root.getHeight()
+                            < pillRootFullHeightPx) {
+                int shrink = pillRootFullHeightPx
+                        - root.getHeight();
+                translation += Math.min(shrink,
+                        Math.max(effective, imeBottomPx));
+            }
+            searchPill.setTranslationY(translation);
+        }
+        if (alphabetView != null) {
+            alphabetView.imeBottomPx = effective;
+            alphabetView.invalidate();
+        }
+    }
+
+    /** Park the pill at its current above-keyboard height. */
+    private void armPillHold() {
+        // Already parked: keep the original held height.
+        // Re-arming in onPause read the raw animated inset,
+        // which the launch-time keyboard hide may already
+        // have lowered, parking the pill below its place.
+        if (pillHoldActive) return;
+        if (imeAnimatedPx <= 0) return;
+        pillHoldActive = true;
+        // Never park above the known final inset.
+        pillHeldImePx = imeBottomPx > 0
+                ? Math.min(imeAnimatedPx, imeBottomPx)
+                : imeAnimatedPx;
+        if (pillHeldImePx <= 0) {
+            pillHoldActive = false;
+            return;
+        }
+        pillHoldSawImeOnReturn = false;
+        if (pillInsetAnimator != null) {
+            pillInsetAnimator.cancel();
+            pillInsetAnimator = null;
+        }
+        applyPillTranslation();
+    }
+
+    /**
+     * Keyboard has arrived under the parked pill: unpark
+     * starting from exactly the held height and glide to
+     * the real inset. Identical heights (the normal case)
+     * mean zero movement; a changed keyboard height glides
+     * instead of stepping up or down in one frame.
+     */
+    private void unparkPillGlideToFinal() {
+        int fromPx = pillHeldImePx;
+        pillHoldActive = false;
+        pillHeldImePx = 0;
+        pillHoldSawImeOnReturn = false;
+        mainHandler.removeCallbacks(pillHoldSettle);
+        mainHandler.removeCallbacks(pillHoldFallbackCheck);
+        imeAnimatedPx = fromPx;
+        animateDisplayedImeTo(imeBottomPx);
+    }
+
+    /**
+     * Unpark. With animateDown and no keyboard up, the pill
+     * glides back to its resting place (Home navigation,
+     * dismissal after return, settle timeout) instead of
+     * dropping in one frame.
+     */
+    private void releasePillHold(boolean animateDown) {
+        if (!pillHoldActive) return;
+        int fromPx = pillHeldImePx;
+        pillHoldActive = false;
+        pillHeldImePx = 0;
+        pillHoldSawImeOnReturn = false;
+        mainHandler.removeCallbacks(pillHoldSettle);
+        mainHandler.removeCallbacks(pillHoldFallbackCheck);
+        if (animateDown) {
+            // Glide from the held height to wherever the
+            // keyboard actually is (0 on Home/dismiss/
+            // timeout) -- never snap, in either direction.
+            imeAnimatedPx = fromPx;
+            animateDisplayedImeTo(imeBottomPx);
+        } else {
+            imeAnimatedPx = imeBottomPx;
+            applyPillTranslation();
+        }
+    }
+
+    /** Glide the displayed IME inset (pill + alphabet band). */
+    private void animateDisplayedImeTo(int targetPx) {
+        if (pillInsetAnimator != null) {
+            pillInsetAnimator.cancel();
+            pillInsetAnimator = null;
+        }
+        if (imeAnimatedPx == targetPx) {
+            applyPillTranslation();
+            return;
+        }
+        pillInsetAnimator = ValueAnimator.ofInt(
+                imeAnimatedPx, targetPx);
+        pillInsetAnimator.setDuration(260L);
+        pillInsetAnimator.setInterpolator(
+                new DecelerateInterpolator(1.5f));
+        pillInsetAnimator.addUpdateListener(
+                new ValueAnimator.AnimatorUpdateListener() {
+                    @Override
+                    public void onAnimationUpdate(
+                            ValueAnimator animation) {
+                        imeAnimatedPx = ((Integer) animation
+                                .getAnimatedValue()).intValue();
+                        // effectiveImePx() caps this at the
+                        // held/final height, so even a
+                        // fallback animator racing the
+                        // system animation cannot overshoot.
+                        applyPillTranslation();
+                    }
+                });
+        pillInsetAnimator.start();
+    }
+
+    /**
+     * Final IME inset changed. If an inset animation is
+     * running, its per-frame progress drives the pill and
+     * this does nothing. Otherwise (API < 30, or an inset
+     * change with no animation, e.g. while paused) animate
+     * the displayed inset to the target so the pill still
+     * never teleports.
+     */
+    private void onImeInsetChanged() {
+        if (imeAnimationRunning) return;
+        if (pillHoldActive) {
+            // Parked: NEVER unpark or animate on the
+            // final-inset dispatch. That dispatch can land
+            // before onPrepare, and v1.4.19 unparking here
+            // removed the parked clamp and raced the
+            // fallback animator against the system inset
+            // animation (overshoot). The animation's onEnd
+            // unparks; if no animation ever runs, this
+            // delayed check unparks with a glide instead.
+            if (imeBottomPx > 0) {
+                mainHandler.removeCallbacks(
+                        pillHoldFallbackCheck);
+                mainHandler.postDelayed(
+                        pillHoldFallbackCheck, 400L);
+            }
+            return;
+        }
+        animateDisplayedImeTo(imeBottomPx);
+    }
+
+    /** Searching = pill shown and (focused or a query present).
+     *  Hiding the pill in preferences keeps the query stored
+     *  but stops it filtering/hiding the alphabet, so the full
+     *  list is usable; showing the pill brings the query back. */
+    private boolean searchActive() {
+        return showSearchBar
+                && ((searchView != null && searchView.hasFocus())
+                || (searchQuery != null
+                        && !searchQuery.trim().isEmpty()));
+    }
+
+    /**
+     * Alphabet character scroll must not come while searching
+     * (Zannan): strip and bubble hide and stop intercepting
+     * touches whenever the pill is focused or a query is
+     * present, and return once cleared + unfocused. GONE (not
+     * INVISIBLE) so no touch interception; the list and pill
+     * are laid out independently of the strip, so nothing
+     * jumps when it hides or returns.
+     */
+    private void updateAlphabetVisibility() {
+        boolean show = showAlphabet && !searchActive();
+        if (!show) forceEndScrub();
+        if (alphabetView != null) {
+            alphabetView.setVisibility(
+                    show ? View.VISIBLE : View.GONE);
+        }
+        if (!show && charBubble != null) {
+            charBubble.setVisibility(View.GONE);
+        }
+    }
+
+    /**
+     * Focus the search field and open the keyboard. Explicit
+     * (not SHOW_IMPLICIT): an implicit request is dropped if
+     * the system thinks the keyboard was dismissed by the user,
+     * which made re-tapping the pill after dismissing the
+     * keyboard do nothing. Retried once posted, in case the
+     * first request lands before the window/page is ready.
+     */
+    private void focusSearch() {
+        if (searchView == null || !resumed) return;
+        if (pager != null && pager.page != 1) return;
+        if (settingsOpen || privateOpen || tasksOpen) return;
+        final EditText target = searchView;
+        if (imeBottomPx == 0) searchKeyboardSeenOpen = false;
+        if (pillHoldActive) {
+            // If the keyboard never actually opens, settle
+            // the parked pill back down smoothly instead of
+            // leaving it floating.
+            mainHandler.removeCallbacks(pillHoldSettle);
+            mainHandler.postDelayed(pillHoldSettle, 900L);
+        }
+        target.requestFocus();
+        target.post(new Runnable() {
+            @Override
+            public void run() {
+                if (searchView != target || !resumed) return;
+                if (pager != null && pager.page != 1) return;
+                if (settingsOpen || privateOpen || tasksOpen) return;
+                if (!target.hasFocus()) target.requestFocus();
+                try {
+                    InputMethodManager imm = (InputMethodManager)
+                            getSystemService(
+                                    Context.INPUT_METHOD_SERVICE);
+                    if (imm != null) {
+                        imm.showSoftInput(target, 0);
+                    }
+                } catch (Exception ignored) { }
+            }
+        });
+    }
+
+    /**
+     * Tap on the shared pill. On the app list it just focuses.
+     * On home it slides to the app list and focuses with the
+     * keyboard immediately, in parallel with the slide; the
+     * pill itself is fixed and does not move with either.
+     */
+    private void activateSearch() {
+        if (searchView == null || !resumed) return;
+        if (settingsOpen || privateOpen || tasksOpen) return;
+        if (pager != null && pager.page == 0) {
+            // Slide and keyboard in parallel (v1.4.19): the
+            // pill is a fixed overlay, so nothing conflicts,
+            // and the old ~220ms wait for the slide to land
+            // made the keyboard feel slow from home. Focus +
+            // showSoftInput go out on the same tap, exactly
+            // like tapping the pill on the app list; the
+            // pager page is already 1 the moment goToPage is
+            // called, so focusSearch's page guard passes.
+            pager.goToPage(1, true);
+            if (searchView.getText() != null) {
+                try {
+                    searchView.setSelection(
+                            searchView.getText().length());
+                } catch (Exception ignored) { }
+            }
+            updateAlphabetVisibility();
+            focusSearch();
+        } else {
+            focusSearch();
+        }
+    }
+
+    /** Hide the keyboard; optionally also drop search focus. */
+    private void hideSearchKeyboard(boolean clearFocus) {
+        if (clearFocus) searchKeyboardSeenOpen = false;
+        try {
+            InputMethodManager imm = (InputMethodManager)
+                    getSystemService(Context.INPUT_METHOD_SERVICE);
+            View focused = getCurrentFocus();
+            if (imm != null && focused != null) {
+                imm.hideSoftInputFromWindow(
+                        focused.getWindowToken(), 0);
+            }
+        } catch (Exception ignored) { }
+        if (clearFocus && searchView != null
+                && searchView.hasFocus()) {
+            searchView.clearFocus();
+        }
+    }
+
+    /**
+     * Voice search via the system recognizer activity: it does
+     * the recording, so TakeBack needs no RECORD_AUDIO
+     * permission. Result fills the search query.
+     */
+    private void startVoiceSearch() {
+        reopenSearchKeyboardOnReturn = false;
+        restoreSearchFocusOnResume = searchView != null
+                && (searchView.hasFocus() || imeBottomPx > 0);
+        if (restoreSearchFocusOnResume) armPillHold();
+        if (pager != null && pager.page == 0) {
+            // Mic on home: move to the app list first, then
+            // voice search; result (or cancel) lands there
+            // focused, like tapping the pill.
+            pager.goToPage(1, true);
+            restoreSearchFocusOnResume = searchView != null;
+        }
+        Intent intent = new Intent(
+                RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "Search apps");
+        try {
+            if (intent.resolveActivity(getPackageManager()) == null) {
+                restoreSearchFocusOnResume = false;
+                showToast("Voice search isn't available on this phone");
+                return;
+            }
+            startActivityForResult(intent, REQ_VOICE);
+        } catch (Exception e) {
+            restoreSearchFocusOnResume = false;
+            showToast("Voice search isn't available on this phone");
+        }
+    }
+
+    /** Touches starting on the pill must not become pager swipes. */
+    private View.OnTouchListener pillTouchGuard() {
+        return new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                if (event.getActionMasked()
+                        == MotionEvent.ACTION_DOWN
+                        && v.getParent() != null) {
+                    v.getParent()
+                            .requestDisallowInterceptTouchEvent(true);
+                }
+                return false;
+            }
+        };
+    }
+
+    /**
+     * Floating bottom search pill matching Zannan's screenshot
+     * (measured: width ~65% of screen, height ~44dp, fully
+     * rounded, fill ~#202022, magnifier left, grey "Search"
+     * hint, microphone right). Typing filters the app list
+     * live; Enter opens the first result; x clears.
+     */
+    private LinearLayout buildSearchPill() {
+        LinearLayout pill = new LinearLayout(this);
+        pill.setOrientation(LinearLayout.HORIZONTAL);
+        pill.setGravity(Gravity.CENTER_VERTICAL);
+        pill.setPadding(dp(16), 0, dp(6), 0);
+        GradientDrawable pillBg = new GradientDrawable();
+        pillBg.setShape(GradientDrawable.RECTANGLE);
+        pillBg.setCornerRadius(dp(22));
+        pillBg.setColor(searchPillColor());
+        pill.setBackground(pillBg);
+        // Only the EditText may take focus inside the pill;
+        // the container/icons/clear are click targets only, so
+        // a tap can never land focus on a non-text view.
+        pill.setFocusable(false);
+        pill.setDescendantFocusability(
+                ViewGroup.FOCUS_AFTER_DESCENDANTS);
+        pill.setOnTouchListener(pillTouchGuard());
+        pill.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { activateSearch(); }
+        });
+
+        IconView magnifier = new IconView(this, IconView.SEARCH,
+                searchHintColor(), dp(20), false);
+        magnifier.setContentDescription("Search");
+        magnifier.setFocusable(false);
+        magnifier.setOnTouchListener(pillTouchGuard());
+        magnifier.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { activateSearch(); }
+        });
+        pill.addView(magnifier, new LinearLayout.LayoutParams(
+                dp(24), ViewGroup.LayoutParams.MATCH_PARENT));
+
+        searchView = new EditText(this);
+        searchView.setFocusable(true);
+        searchView.setFocusableInTouchMode(true);
+        searchView.setCursorVisible(true);
+        searchView.setHint("Search");
+        searchView.setSingleLine(true);
+        searchView.setTextColor(fgColor());
+        searchView.setHintTextColor(searchHintColor());
+        searchView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+        searchView.setTypeface(typeface());
+        searchView.setIncludeFontPadding(true);
+        searchView.setBackground(null);
+        if (Build.VERSION.SDK_INT >= 29) {
+            GradientDrawable cursor = new GradientDrawable();
+            cursor.setColor(fgColor());
+            cursor.setSize(dp(2), dp(20));
+            searchView.setTextCursorDrawable(cursor);
+        }
+        searchView.setPadding(dp(6), 0, dp(2), 0);
+        searchView.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        searchView.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        searchView.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                if (event.getActionMasked()
+                        == MotionEvent.ACTION_DOWN
+                        && v.getParent() != null) {
+                    v.getParent()
+                            .requestDisallowInterceptTouchEvent(true);
+                }
+                if (pager != null && pager.page == 0) {
+                    // Consume on home so the EditText does not
+                    // grab focus/keyboard before the slide to
+                    // the app list; activate on release.
+                    if (event.getActionMasked()
+                            == MotionEvent.ACTION_UP) {
+                        activateSearch();
+                    }
+                    return true;
+                }
+                return false;
+            }
+        });
+        searchView.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { activateSearch(); }
+        });
+        searchView.setOnFocusChangeListener(
+                new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                updateAlphabetVisibility();
+                if (!hasFocus && pendingInsetRebuild
+                        && imeBottomPx == 0 && resumed) {
+                    pendingInsetRebuild = false;
+                    mainHandler.post(new Runnable() {
+                        @Override
+                        public void run() { rebuildUI(); }
+                    });
+                }
+            }
+        });
+        if (!searchQuery.isEmpty()) {
+            searchView.setText(searchQuery);
+            searchView.setSelection(searchQuery.length());
+        }
+        searchView.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence cs, int a,
+                                          int b, int c) { }
+            @Override
+            public void onTextChanged(CharSequence cs, int a,
+                                      int b, int c) {
+                // Typing moves the list itself; a saved scroll
+                // position from before a launch must not yank
+                // the results back on the next refresh.
+                listScrollRestorePending = false;
+                searchQuery = cs == null ? "" : cs.toString();
+                if (searchClearView != null) {
+                    searchClearView.setVisibility(
+                            searchQuery.isEmpty()
+                                    ? View.GONE : View.VISIBLE);
+                }
+                refreshVisibleApps();
+                updateAlphabetVisibility();
+            }
+            @Override
+            public void afterTextChanged(Editable e) { }
+        });
+        searchView.setOnEditorActionListener(
+                new TextView.OnEditorActionListener() {
+                    @Override
+                    public boolean onEditorAction(TextView v,
+                                                  int actionId,
+                                                  android.view.KeyEvent event) {
+                        if (actionId == EditorInfo.IME_ACTION_SEARCH
+                                || actionId == EditorInfo.IME_ACTION_DONE
+                                || (event != null
+                                && event.getKeyCode()
+                                == android.view.KeyEvent.KEYCODE_ENTER
+                                && event.getAction()
+                                == android.view.KeyEvent.ACTION_DOWN)) {
+                            if (showPrivateRow
+                                    && privateSearchTier >= 0
+                                    && (visibleApps.isEmpty()
+                                            || privateSearchTier
+                                                    < searchTierOf(
+                                                            visibleApps
+                                                                    .get(0)))) {
+                                dismissSearchKeyboardKeepingQuery();
+                                openPrivateSpace();
+                            } else if (!visibleApps.isEmpty()) {
+                                AppEntry first = visibleApps.get(0);
+                                dismissSearchKeyboardKeepingQuery();
+                                launchApp(first, v);
+                            }
+                            return true;
+                        }
+                        return false;
+                    }
+                });
+        pill.addView(searchView, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+
+        searchClearView = makeText("\u2715", 15f, searchHintColor());
+        searchClearView.setGravity(Gravity.CENTER);
+        searchClearView.setContentDescription("Clear search");
+        searchClearView.setFocusable(false);
+        searchClearView.setVisibility(searchQuery.isEmpty()
+                ? View.GONE : View.VISIBLE);
+        searchClearView.setOnTouchListener(pillTouchGuard());
+        searchClearView.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                // Clearing while focused keeps focus + keyboard;
+                // clearing while unfocused (keyboard dismissed,
+                // query kept) must not pop the keyboard up.
+                boolean hadFocus = searchView != null
+                        && searchView.hasFocus();
+                listScrollRestorePending = false;
+                reopenSearchKeyboardOnReturn = false;
+                searchQuery = "";
+                if (searchView != null) searchView.setText("");
+                refreshVisibleApps();
+                updateAlphabetVisibility();
+                if (hadFocus) focusSearch();
+            }
+        });
+        pill.addView(searchClearView, new LinearLayout.LayoutParams(
+                dp(32), ViewGroup.LayoutParams.MATCH_PARENT));
+
+        IconView mic = new IconView(this, IconView.MIC,
+                searchHintColor(), dp(20), false);
+        mic.setContentDescription("Voice search");
+        mic.setFocusable(false);
+        mic.setOnTouchListener(pillTouchGuard());
+        mic.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { startVoiceSearch(); }
+        });
+        pill.addView(mic, new LinearLayout.LayoutParams(
+                dp(40), ViewGroup.LayoutParams.MATCH_PARENT));
+        return pill;
+    }
+
     private FrameLayout buildListPage() {
         FrameLayout page = new FrameLayout(this);
         page.setBackgroundColor(bgColor());
+        // Alphabet letters shift up to ~102dp left of their 10%-wide
+        // strip while scrubbing; with the default clipChildren=true
+        // the page clipped them at the strip edge, so the shifted
+        // letters vanished into the black background.
+        page.setClipChildren(false);
+        page.setClipToPadding(false);
 
         appListView = new ListView(this);
         appListView.setDivider(null);
@@ -1106,16 +2491,42 @@ public class MainActivity extends Activity {
         appListView.setOverScrollMode(View.OVER_SCROLL_NEVER);
         appListView.setCacheColorHint(Color.TRANSPARENT);
         appListView.setSelector(android.R.color.transparent);
-        appListView.setPadding(0, showSearchBar ? statusBarHeightPx() + dp(73) + dp(89) : dp(89), 0, dp(48));
+        // First app glyph ~14dp below the home clock glyph.
+        // Bottom padding lets the last apps + Private Space row
+        // scroll clear of the floating search pill (44dp tall,
+        // 36dp above the nav inset). jumpToIndex reads
+        // getPaddingTop() live, so the 30% landing is unchanged.
+        appListView.setPadding(0, appListTopPaddingPx(), 0,
+                showSearchBar ? safeBottomPx() + dp(96) : dp(48));
         appListView.setClipToPadding(false);
         appAdapter = new AppListAdapter();
         appListView.setAdapter(appAdapter);
+        // Grabbing the list ends any saved-scroll restore: the
+        // user is moving it themselves now.
+        appListView.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                if (event.getActionMasked()
+                        == MotionEvent.ACTION_DOWN) {
+                    listScrollRestorePending = false;
+                }
+                return false;
+            }
+        });
         page.addView(appListView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
+        // The search pill is NOT part of this page any more:
+        // one fixed pill overlays both pages (see buildUI).
+        // The alphabet band ends nav + 150dp, well above the
+        // pill top (nav + 80dp), and the scrub bubble is a
+        // root overlay above the pill, so scrub visuals are
+        // never hidden behind it.
         alphabetView = new AlphabetIndexView(this);
-        alphabetView.setVisibility(showAlphabet ? View.VISIBLE : View.GONE);
+        alphabetView.imeBottomPx = effectiveImePx();
+        alphabetView.setVisibility(showAlphabet && !searchActive()
+                ? View.VISIBLE : View.GONE);
         FrameLayout.LayoutParams alphaParams = new FrameLayout.LayoutParams(
                 Math.round(getResources().getDisplayMetrics().widthPixels
                         * 0.10f),
@@ -1123,70 +2534,14 @@ public class MainActivity extends Activity {
         alphaParams.gravity = Gravity.RIGHT;
         page.addView(alphabetView, alphaParams);
 
-        // Letter bubble shown while scrubbing the alphabet index:
-        // 60dp dark circle, bold white 22sp letter.
-        charBubble = new TextView(this);
-        charBubble.setGravity(Gravity.CENTER);
-        charBubble.setTextColor(Color.WHITE);
-        charBubble.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f);
-        charBubble.setTypeface(typeface(), Typeface.BOLD);
-        charBubble.setPadding(dp(10), 0, 0, 0);
-        GradientDrawable bubbleBg = new GradientDrawable();
-        bubbleBg.setShape(GradientDrawable.OVAL);
-        bubbleBg.setColor(Color.rgb(18, 18, 18));
-        charBubble.setBackground(bubbleBg);
-        charBubble.setVisibility(View.GONE);
-        FrameLayout.LayoutParams bubbleParams = new FrameLayout.LayoutParams(
-                dp(60), dp(60));
-        bubbleParams.gravity = Gravity.RIGHT | Gravity.TOP;
-        bubbleParams.rightMargin = dp(56);
-        page.addView(charBubble, bubbleParams);
-
-        if (showSearchBar) {
-            searchView = new EditText(this);
-            searchView.setHint("Search Apps");
-            searchView.setSingleLine(true);
-            searchView.setTextColor(fgColor());
-            searchView.setHintTextColor(mutedColor());
-            searchView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
-            searchView.setTypeface(typeface());
-            searchView.setIncludeFontPadding(true);
-            searchView.setBackgroundTintList(
-                    ColorStateList.valueOf(fgColor()));
-            searchView.setPadding(dp(20), dp(4), dp(10), dp(4));
-            if (!searchQuery.isEmpty()) {
-                searchView.setText(searchQuery);
-                searchView.setSelection(searchQuery.length());
-            }
-            searchView.addTextChangedListener(new TextWatcher() {
-                @Override
-                public void beforeTextChanged(CharSequence cs, int a,
-                                              int b, int c) { }
-                @Override
-                public void onTextChanged(CharSequence cs, int a,
-                                          int b, int c) {
-                    searchQuery = cs == null ? "" : cs.toString();
-                    refreshVisibleApps();
-                }
-                @Override
-                public void afterTextChanged(Editable e) { }
-            });
-            FrameLayout.LayoutParams searchParams =
-                    new FrameLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT, dp(65));
-            searchParams.leftMargin = dp(8);
-            searchParams.rightMargin = dp(8);
-            searchParams.topMargin = statusBarHeightPx() + dp(4);
-            page.addView(searchView, searchParams);
-        } else {
-            searchView = null;
-        }
         return page;
     }
 
     private class AppListAdapter extends BaseAdapter {
         @Override
-        public int getCount() { return visibleApps.size() + 1; } // + Private Space
+        public int getCount() {
+            return visibleApps.size() + (showPrivateRow ? 1 : 0);
+        }
 
         @Override
         public Object getItem(int position) {
@@ -1218,10 +2573,18 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     dp(primarySp() + 30f)));
             row.setTextSize(TypedValue.COMPLEX_UNIT_SP, primarySp());
-            row.setTextColor(fgColor());
+            row.setTextColor(position < visibleApps.size()
+                    ? fgColor() : privateSpaceRowColor());
             row.setTypeface(typeface());
             row.setIncludeFontPadding(true);
-            row.setAlpha(1f);
+            String rowLabel = position < visibleApps.size()
+                    ? visibleApps.get(position).label : "Private Space";
+            // A press-fade animator left over from a tap must not
+            // override the scrub dimming alpha on a recycled row.
+            row.animate().cancel();
+            row.setAlpha(scrubDim > 0f && scrubSection != null
+                    && !scrubSection.equals(firstLetter(rowLabel))
+                    ? 1f - 0.9f * scrubDim : 1f);
             if (position < visibleApps.size()) {
                 final AppEntry entry = visibleApps.get(position);
                 row.setText(entry.label);
@@ -1229,7 +2592,7 @@ public class MainActivity extends Activity {
                 row.setOnClickListener(new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
-                        clearSearchAndKeyboard();
+                        dismissSearchKeyboardKeepingQuery();
                         launchApp(entry, v);
                     }
                 });
@@ -1257,36 +2620,189 @@ public class MainActivity extends Activity {
     }
 
     /** Alphabet index down the right edge; touch/drag jumps the list. */
+
+    /**
+     * Vector-drawn Material-style icons (arrow-back / delete),
+     * matching the reference icon set (MaterialIcons, size 30,
+     * theme text colour) without bundling an icon font. Paths are
+     * drawn on a 24-unit grid, filled with the theme foreground.
+     */
+    private class IconView extends View {
+        static final int ARROW_BACK = 0;
+        static final int DELETE = 1;
+        static final int SEARCH = 2;
+        static final int MIC = 3;
+        private final int kind;
+        private final int color;
+        private final float iconPx;
+        private final boolean alignLeft;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        IconView(Context context, int kind, int color, float iconPx,
+                 boolean alignLeft) {
+            super(context);
+            this.kind = kind;
+            this.color = color;
+            this.iconPx = iconPx;
+            this.alignLeft = alignLeft;
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(color);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float x = alignLeft ? 0f : (getWidth() - iconPx) / 2f;
+            float y = (getHeight() - iconPx) / 2f;
+            canvas.save();
+            canvas.translate(x, y);
+            canvas.scale(iconPx / 24f, iconPx / 24f);
+            Path path = new Path();
+            if (kind == SEARCH) {
+                // Magnifier: stroked circle + handle, own drawing.
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(2.1f);
+                paint.setStrokeCap(Paint.Cap.ROUND);
+                canvas.drawCircle(10.5f, 10.5f, 6.2f, paint);
+                canvas.drawLine(15.2f, 15.2f, 20.5f, 20.5f, paint);
+                paint.setStyle(Paint.Style.FILL);
+                canvas.restore();
+                return;
+            }
+            if (kind == MIC) {
+                // Microphone: filled capsule, stroked cradle arc,
+                // stem and base line, own drawing.
+                android.graphics.RectF capsule =
+                        new android.graphics.RectF(8.7f, 2.5f, 15.3f, 14f);
+                canvas.drawRoundRect(capsule, 3f, 3f, paint);
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(1.9f);
+                paint.setStrokeCap(Paint.Cap.ROUND);
+                android.graphics.RectF arc =
+                        new android.graphics.RectF(5.5f, 8f, 18.5f, 19f);
+                canvas.drawArc(arc, 15f, 150f, false, paint);
+                canvas.drawLine(12f, 18.6f, 12f, 21.2f, paint);
+                canvas.drawLine(8.6f, 21.4f, 15.4f, 21.4f, paint);
+                paint.setStyle(Paint.Style.FILL);
+                canvas.restore();
+                return;
+            }
+            if (kind == ARROW_BACK) {
+                path.moveTo(20f, 11f);
+                path.lineTo(7.83f, 11f);
+                path.lineTo(13.42f, 5.41f);
+                path.lineTo(12f, 4f);
+                path.lineTo(4f, 12f);
+                path.lineTo(12f, 20f);
+                path.lineTo(13.42f, 18.59f);
+                path.lineTo(7.83f, 13f);
+                path.lineTo(20f, 13f);
+                path.close();
+            } else {
+                // Bin body with rounded bottom corners.
+                path.moveTo(6f, 7f);
+                path.lineTo(18f, 7f);
+                path.lineTo(18f, 19f);
+                path.quadTo(18f, 21f, 16f, 21f);
+                path.lineTo(8f, 21f);
+                path.quadTo(6f, 21f, 6f, 19f);
+                path.close();
+                // Lid with handle.
+                path.moveTo(19f, 4f);
+                path.lineTo(15.5f, 4f);
+                path.lineTo(14.5f, 3f);
+                path.lineTo(9.5f, 3f);
+                path.lineTo(8.5f, 4f);
+                path.lineTo(5f, 4f);
+                path.lineTo(5f, 6f);
+                path.lineTo(19f, 6f);
+                path.close();
+            }
+            canvas.drawPath(path, paint);
+            canvas.restore();
+        }
+    }
+
+    /** Back arrow: 30dp Material arrow-back, 44dp touch target. */
+    private IconView makeBackIcon() {
+        IconView back = new IconView(this, IconView.ARROW_BACK,
+                fgColor(), dp(30), true);
+        back.setContentDescription("Back");
+        attachPressFade(back);
+        return back;
+    }
+
     private class AlphabetIndexView extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private List<String> letters = new ArrayList<String>();
-        private String lastLetter = "";
+        // Start index in visibleApps for each letter segment.
+        // Segments follow section changes in the sorted list (the
+        // reference convertData does the same), so '#' can appear
+        // twice: digit/symbol apps before A and symbol/accented
+        // apps after Z. Each segment jumps to its own first app.
+        private List<Integer> segmentStarts = new ArrayList<Integer>();
+        private int lastIndex = -2;
+        private float lastTouchY = 0f;
+        private float currentPos = 0f;
+        private float downX = 0f;
+        private float downY = 0f;
+        private float transX = 0f;
+        private float transY = 0f;
+        private boolean panActive = false;
+        private int activePointerId = -1;
+        int imeBottomPx = 0;
+        private final int touchSlop;
 
         AlphabetIndexView(Context context) {
             super(context);
             setContentDescription("Alphabet index");
+            touchSlop = ViewConfiguration.get(context)
+                    .getScaledTouchSlop();
         }
 
-        void setLetters(List<String> newLetters) {
+        void setLetters(List<String> newLetters,
+                        List<Integer> newSegmentStarts) {
             letters = newLetters;
+            segmentStarts = newSegmentStarts;
+            // If the app list changed under a live scrub (package
+            // change, search filter), the same band index may now
+            // be a different letter: re-evaluate at the finger's
+            // current Y so bubble, jump and dimming stay in sync.
+            if (scrubSection != null && !letters.contains(scrubSection)) {
+                scrubSection = null;
+            }
+            if (activePointerId != -1) {
+                lastIndex = -2;
+                handleScrub(lastTouchY);
+            }
             invalidate();
         }
 
         private float letterHeight() { return dp(16.333f); }
-        private float currentIndex = -1f;
 
         private float bandTop() {
             // Reference: character container absolute, bottom 150
-            // inside the safe-area height (above the nav inset).
+            // inside the safe-area height (above the nav inset),
+            // no top clamp. That already ends the band well above
+            // the search pill (pill top is nav + 80). With the
+            // keyboard open the band rises above the pill, which
+            // sits 12dp over the keyboard, so letters stay
+            // visible/tappable while typing.
             float band = letters.size() * letterHeight();
-            float top = getHeight() - navBarHeightPx() - dp(150) - band;
-            return Math.max(dp(90), top);
+            int reserve = Math.max(navBarHeightPx() + dp(150),
+                    imeBottomPx > 0 ? imeBottomPx + dp(72) : 0);
+            return getHeight() - reserve - band;
         }
 
+        // Reference getTranslateXBasedOnIndex: finger translationX
+        // minus gaussian(|currentPos - i| / 5) * 60dp, but only
+        // once the pan gesture is ACTIVE; before activation (and
+        // after release) letters sit at rest.
         private float shiftFor(int i) {
-            if (currentIndex < 0f) return 0f;
-            float dist = Math.abs(i - currentIndex) / 5f;
-            return (float) (dp(60) * 1.7 * Math.exp(-(dist * dist) / 2.0));
+            if (!panActive) return 0f;
+            float dist = Math.abs(currentPos - i) / 5f;
+            double gauss = 1.7 * Math.exp(-(dist * dist) / 2.0);
+            return (float) (transX - gauss * dp(60));
         }
 
         @Override
@@ -1304,51 +2820,188 @@ public class MainActivity extends Activity {
             for (int i = 0; i < letters.size(); i++) {
                 float y = top + i * lh + lh * 0.76f;
                 canvas.drawText(letters.get(i),
-                        getWidth() / 2f - shiftFor(i), y, paint);
+                        getWidth() / 2f + shiftFor(i), y, paint);
             }
         }
 
         @Override
         public boolean onTouchEvent(MotionEvent event) {
             int action = event.getActionMasked();
-            if (action == MotionEvent.ACTION_DOWN
-                    || action == MotionEvent.ACTION_MOVE) {
-                if (letters.isEmpty()) return true;
-                float top = bandTop();
-                int idx = (int) ((event.getY() - top) / letterHeight());
-                if (idx < 0) idx = 0;
-                if (idx >= letters.size()) idx = letters.size() - 1;
-                String letter = letters.get(idx);
-                currentIndex = (event.getY() - top) / letterHeight();
-                invalidate();
-                showCharBubble(letter, event.getY(), shiftFor(idx));
-                if (!letter.equals(lastLetter) || action == MotionEvent.ACTION_DOWN) {
-                    lastLetter = letter;
-                    jumpToLetter(letter);
-                    performHapticFeedback(
-                            android.view.HapticFeedbackConstants.KEYBOARD_TAP);
+            if (action == MotionEvent.ACTION_DOWN) {
+                if (letters.isEmpty()) return false;
+                activePointerId = event.getPointerId(0);
+                downX = event.getX();
+                downY = event.getY();
+                lastTouchY = event.getY();
+                transX = 0f;
+                transY = 0f;
+                panActive = false;
+                if (getParent() != null) {
+                    getParent().requestDisallowInterceptTouchEvent(true);
                 }
+                setScrubbing(true);
+                handleScrub(event.getY());
+                return true;
+            }
+            if (action == MotionEvent.ACTION_MOVE) {
+                int pi = event.findPointerIndex(activePointerId);
+                if (pi < 0) return true;
+                transX = event.getX(pi) - downX;
+                transY = event.getY(pi) - downY;
+                lastTouchY = event.getY(pi);
+                if (!panActive && Math.hypot(transX, transY)
+                        > touchSlop) {
+                    panActive = true;
+                }
+                handleScrub(event.getY(pi));
                 return true;
             }
             if (action == MotionEvent.ACTION_UP
-                    || action == MotionEvent.ACTION_CANCEL) {
-                lastLetter = "";
-                currentIndex = -1f;
-                invalidate();
-                hideCharBubble();
+                    || action == MotionEvent.ACTION_CANCEL
+                    || (action == MotionEvent.ACTION_POINTER_UP
+                    && event.getPointerId(event.getActionIndex())
+                    == activePointerId)) {
+                endScrub();
                 return true;
             }
             return super.onTouchEvent(event);
         }
+
+        private void handleScrub(float y) {
+            if (letters.isEmpty()) return;
+            float top = bandTop();
+            currentPos = (y - top) / letterHeight();
+            int idx = (int) Math.floor(currentPos);
+            invalidate();
+            // Reference: index outside the letter list does nothing
+            // (no clamp, no jump, no haptic, bubble letter and
+            // visible section unchanged) — only the shift/bubble
+            // position keep following the finger.
+            if (idx >= 0 && idx < letters.size() && idx != lastIndex) {
+                lastIndex = idx;
+                String letter = letters.get(idx);
+                scrubSection = letter;
+                // Rebind rows with the new dimming section first,
+                // then jump, so the layout pass that lands the
+                // list already has correct bright/dim rows.
+                if (appAdapter != null) {
+                    appAdapter.notifyDataSetChanged();
+                }
+                jumpToIndex(segmentStarts.get(idx).intValue());
+                tickHaptic();
+            }
+            String bubbleLetter = scrubSection != null
+                    ? scrubSection : "#";
+            float bubbleShift = panActive
+                    ? (float) (1.7 * Math.exp(-Math.pow(
+                            Math.abs(currentPos - Math.max(0,
+                                    Math.min(letters.size() - 1,
+                                            idx))) / 5f, 2) / 2.0)
+                            * dp(60))
+                    : 0f;
+            showCharBubble(bubbleLetter, y, bubbleShift, transX,
+                    transY);
+        }
+
+        private void endScrub() {
+            resetScrub();
+            hideCharBubble();
+            setScrubbing(false);
+        }
+
+        /** Clear touch/shift state without touching dimming. */
+        void resetScrub() {
+            lastIndex = -2;
+            currentPos = 0f;
+            transX = 0f;
+            transY = 0f;
+            panActive = false;
+            activePointerId = -1;
+            invalidate();
+        }
     }
 
-    private void showCharBubble(String letter, float touchY, float shiftPx) {
+    private void setScrubbing(boolean on) {
+        scrubbing = on;
+        if (scrubDimAnimator != null) scrubDimAnimator.cancel();
+        if (on) {
+            // Reference: non-section rows dim to 0.1 immediately.
+            scrubDim = 1f;
+            if (appAdapter != null) appAdapter.notifyDataSetChanged();
+        } else {
+            // Reference: opacity returns withTiming 300ms.
+            scrubDimAnimator = ValueAnimator.ofFloat(scrubDim, 0f);
+            scrubDimAnimator.setDuration(300L);
+            scrubDimAnimator.addUpdateListener(
+                    new ValueAnimator.AnimatorUpdateListener() {
+                        @Override
+                        public void onAnimationUpdate(
+                                ValueAnimator animation) {
+                            scrubDim = ((Float) animation
+                                    .getAnimatedValue()).floatValue();
+                            if (appAdapter != null) {
+                                appAdapter.notifyDataSetChanged();
+                            }
+                        }
+                    });
+            scrubDimAnimator.start();
+        }
+    }
+
+    /** Instantly clear scrub state (no fade) for pause/rebuild. */
+    private void forceEndScrub() {
+        if (scrubDimAnimator != null) {
+            scrubDimAnimator.cancel();
+            scrubDimAnimator = null;
+        }
+        scrubbing = false;
+        scrubDim = 0f;
+        scrubSection = null;
+        hideCharBubble();
+        if (alphabetView != null) alphabetView.resetScrub();
+        if (appAdapter != null) appAdapter.notifyDataSetChanged();
+    }
+
+    /** Reference haptic: effectTick, ignoring system settings. */
+    private void tickHaptic() {
+        try {
+            android.os.Vibrator vibrator = (android.os.Vibrator)
+                    getSystemService(Context.VIBRATOR_SERVICE);
+            if (vibrator != null && vibrator.hasVibrator()
+                    && android.os.Build.VERSION.SDK_INT >= 29) {
+                vibrator.vibrate(android.os.VibrationEffect
+                        .createPredefined(
+                                android.os.VibrationEffect
+                                        .EFFECT_TICK));
+                return;
+            }
+        } catch (Exception ignored) { }
+        if (root != null) {
+            root.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.CLOCK_TICK);
+        }
+    }
+
+    private void showCharBubble(String letter, float touchY,
+                                float shiftPx, float transXPx,
+                                float transYPx) {
         if (charBubble == null) return;
         charBubble.setText(letter);
+        // Reference bubble opacity interpolates translationY
+        // [-51,-50,0,50,51] -> [100,100,0,100,100]: invisible on a
+        // stationary touch, fully visible after ~0.5dp of movement.
+        float tyDp = transYPx / getResources()
+                .getDisplayMetrics().density;
+        charBubble.setAlpha(Math.min(1f, Math.abs(tyDp) / 0.5f));
         FrameLayout.LayoutParams params =
                 (FrameLayout.LayoutParams) charBubble.getLayoutParams();
         params.topMargin = Math.round(touchY - dp(30));
-        params.rightMargin = dp(21) + Math.round(shiftPx);
+        // Bubble is a 60dp circle centred in the right-10% strip,
+        // translated by (finger translationX - gaussian shift - 60).
+        float stripWidth = getResources().getDisplayMetrics()
+                .widthPixels * 0.10f;
+        params.rightMargin = Math.round(stripWidth
+                + (dp(60) - stripWidth) / 2f - transXPx + shiftPx);
         charBubble.setLayoutParams(params);
         charBubble.setVisibility(View.VISIBLE);
     }
@@ -1391,32 +3044,213 @@ public class MainActivity extends Activity {
         return renamed.trim().isEmpty() ? original : renamed.trim();
     }
 
-    /** App list = all apps minus hidden, filtered by search text. */
+    // ------------------------------------------------------------ search matching
+
+    /** Fold accents and case: "Éclair" -> "eclair". */
+    private static String foldSearch(String s) {
+        if (s == null) return "";
+        String n = Normalizer.normalize(s, Normalizer.Form.NFD);
+        n = n.replaceAll("\\p{M}+", "");
+        return n.toLowerCase(Locale.ENGLISH);
+    }
+
+    /**
+     * Search words of a name/query: folded, split on anything
+     * non-alphanumeric and on letter/digit boundaries
+     * ("1Password" -> [1, password], "ChatGPT" -> [chatgpt]),
+     * number words mapped to digits ("one" -> "1") so
+     * "one password" and "1password" both find 1Password.
+     */
+    private static List<String> searchWords(String s) {
+        String folded = foldSearch(s)
+                .replaceAll("([a-z])([0-9])", "$1 $2")
+                .replaceAll("([0-9])([a-z])", "$1 $2");
+        List<String> out = new ArrayList<String>();
+        for (String w : folded.split("[^a-z0-9]+")) {
+            if (w.isEmpty()) continue;
+            if ("zero".equals(w)) w = "0";
+            else if ("one".equals(w)) w = "1";
+            else if ("two".equals(w)) w = "2";
+            else if ("three".equals(w)) w = "3";
+            else if ("four".equals(w)) w = "4";
+            else if ("five".equals(w)) w = "5";
+            else if ("six".equals(w)) w = "6";
+            else if ("seven".equals(w)) w = "7";
+            else if ("eight".equals(w)) w = "8";
+            else if ("nine".equals(w)) w = "9";
+            else if ("ten".equals(w)) w = "10";
+            out.add(w);
+        }
+        return out;
+    }
+
+    private static String joinWords(List<String> words) {
+        StringBuilder sb = new StringBuilder();
+        for (String w : words) sb.append(w);
+        return sb.toString();
+    }
+
+    private static boolean isSubsequence(String q, String n) {
+        int i = 0;
+        for (int j = 0; j < n.length() && i < q.length(); j++) {
+            if (n.charAt(j) == q.charAt(i)) i++;
+        }
+        return i == q.length();
+    }
+
+    /**
+     * Match tier of a name for a query, -1 = no match. Spaces
+     * and punctuation are ignored on both sides, so
+     * "playstore", "play store" and "play-store" all match
+     * "Play Store". Tiers (best first): 0 exact, 1 name starts
+     * with query, 2 a word starts with query, 3 substring,
+     * 4 every query word matches a name word ("store play"),
+     * 5 initials ("ps" -> Play Store, query length >= 2),
+     * 6 subsequence ("gpay" -> Google Pay, "plystre" -> Play
+     * Store; query length >= 4 so short queries stay clean).
+     */
+    private static int searchTier(String name, String query) {
+        List<String> qw = searchWords(query);
+        String qn = joinWords(qw);
+        if (qn.isEmpty()) return -1;
+        List<String> nw = searchWords(name);
+        String nn = joinWords(nw);
+        if (nn.isEmpty()) return -1;
+        if (qn.equals(nn)) return 0;
+        if (nn.startsWith(qn)) return 1;
+        for (String w : nw) {
+            if (w.startsWith(qn)) return 2;
+        }
+        if (nn.contains(qn)) return 3;
+        if (qw.size() >= 2) {
+            boolean all = true;
+            for (String t : qw) {
+                boolean hit = false;
+                for (String w : nw) {
+                    if (w.startsWith(t) || w.contains(t)) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (!hit) { all = false; break; }
+            }
+            if (all) return 4;
+        }
+        if (qn.length() >= 2) {
+            StringBuilder initials = new StringBuilder();
+            for (String w : nw) initials.append(w.charAt(0));
+            if (initials.toString().startsWith(qn)) return 5;
+        }
+        if (qn.length() >= 4 && isSubsequence(qn, nn)) return 6;
+        return -1;
+    }
+
+    /** Best tier across display (renamed) and original name. */
+    private int searchTierOf(AppEntry e) {
+        int tier = searchTier(e.label, searchQuery);
+        if (e.originalLabel != null
+                && !e.originalLabel.equals(e.label)) {
+            int other = searchTier(e.originalLabel, searchQuery);
+            if (other >= 0 && (tier < 0 || other < tier)) {
+                tier = other;
+            }
+        }
+        return tier;
+    }
+
+    /**
+     * App list = all apps minus hidden, filtered and ranked by
+     * search match tier (alphabetical within a tier). Empty
+     * query = the full A-Z list, unchanged. The Private Space
+     * row is a search result too: shown for an empty query or
+     * a query matching "Private Space" at any tier.
+     */
     private void refreshVisibleApps() {
         List<String> hidden = hiddenAppIds();
-        String query = searchQuery == null ? ""
-                : searchQuery.trim().toLowerCase(Locale.ENGLISH);
+        boolean searching = showSearchBar && searchQuery != null
+                && !joinWords(searchWords(searchQuery)).isEmpty();
         visibleApps.clear();
-        for (AppEntry e : allApps) {
-            if (hidden.contains(e.packageName)) continue;
-            if (!query.isEmpty()
-                    && !e.label.toLowerCase(Locale.ENGLISH).contains(query)) {
-                continue;
+        if (!searching) {
+            for (AppEntry e : allApps) {
+                if (hidden.contains(e.packageName)) continue;
+                visibleApps.add(e);
             }
-            visibleApps.add(e);
+            showPrivateRow = true;
+            privateSearchTier = -1;
+        } else {
+            final Map<AppEntry, Integer> tiers =
+                    new HashMap<AppEntry, Integer>();
+            for (AppEntry e : allApps) {
+                if (hidden.contains(e.packageName)) continue;
+                int tier = searchTierOf(e);
+                if (tier < 0) continue;
+                tiers.put(e, Integer.valueOf(tier));
+                visibleApps.add(e);
+            }
+            Collections.sort(visibleApps, new Comparator<AppEntry>() {
+                @Override
+                public int compare(AppEntry a, AppEntry b) {
+                    int ta = tiers.get(a).intValue();
+                    int tb = tiers.get(b).intValue();
+                    if (ta != tb) return ta - tb;
+                    return a.label.compareToIgnoreCase(b.label);
+                }
+            });
+            privateSearchTier = searchTier("Private Space", searchQuery);
+            showPrivateRow = privateSearchTier >= 0;
         }
         if (appAdapter != null) appAdapter.notifyDataSetChanged();
+        // A data refresh (package change, return from an app)
+        // must not reset a searched list to the top.
+        if (listScrollRestorePending) restoreListScroll();
         refreshAlphabet();
     }
 
-    private void jumpToLetter(String letter) {
-        for (int i = 0; i < visibleApps.size(); i++) {
-            if (firstLetter(visibleApps.get(i).label).equals(letter)) {
-                appListView.setSelectionFromTop(i,
-                        Math.round(appListView.getHeight() * 0.3f));
-                return;
+    private void saveListScroll() {
+        if (appListView == null) return;
+        int index = appListView.getFirstVisiblePosition();
+        if (index < 0) return;
+        View child = appListView.getChildAt(0);
+        savedListIndex = index;
+        savedListTopPx = child != null ? child.getTop()
+                : appListView.getPaddingTop();
+        listScrollRestorePending = true;
+    }
+
+    private void restoreListScroll() {
+        if (appListView == null || savedListIndex < 0) return;
+        int count = appAdapter != null ? appAdapter.getCount() : 0;
+        if (count == 0) return;
+        int index = Math.min(savedListIndex, count - 1);
+        appListView.setSelectionFromTop(index, savedListTopPx);
+    }
+
+    private void jumpToIndex(int index) {
+        listScrollRestorePending = false;
+        // Reference scroll wrapper dismisses the keyboard first;
+        // search text is kept.
+        try {
+            InputMethodManager imm = (InputMethodManager)
+                    getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null && getCurrentFocus() != null) {
+                imm.hideSoftInputFromWindow(
+                        getCurrentFocus().getWindowToken(), 0);
             }
-        }
+        } catch (Exception ignored) { }
+        if (appListView == null || index < 0
+                || index >= visibleApps.size()) return;
+        // Reference: scrollToIndex viewPosition 0.3 — the first
+        // app of the letter lands with its top at 30% of the
+        // viewport. ListView.setSelectionFromTop adds the list's
+        // top padding to the offset (mSpecificTop = listPadding
+        // + y), so subtract it back out; otherwise the letter's
+        // first app landed at 30% + 89dp and the previous
+        // letter's apps sat at the 30% line. setSelectionFromTop
+        // also aborts any list fling, so fast scrubs land on the
+        // last letter touched.
+        int offset = Math.round(appListView.getHeight() * 0.3f)
+                - appListView.getPaddingTop();
+        appListView.setSelectionFromTop(index, offset);
     }
 
     private String firstLetter(String label) {
@@ -1427,20 +3261,25 @@ public class MainActivity extends Activity {
 
     private void refreshAlphabet() {
         if (alphabetView == null) return;
+        // Reference char list (convertData) follows the sorted
+        // visible apps in order, pushing a letter whenever the
+        // section changes — filtered by search/hidden state.
+        // '#' therefore appears once per # segment (digits before
+        // A, symbols/accented after Z), and each segment records
+        // its first app index so scrubbing to it shows that
+        // segment's apps, not index 0.
         List<String> letters = new ArrayList<String>();
-        for (AppEntry e : visibleApps) {
-            String l = firstLetter(e.label);
-            if (!letters.contains(l)) letters.add(l);
-        }
-        Collections.sort(letters, new Comparator<String>() {
-            @Override
-            public int compare(String a, String b) {
-                if ("#".equals(a)) return 1;
-                if ("#".equals(b)) return -1;
-                return a.compareTo(b);
+        List<Integer> segmentStarts = new ArrayList<Integer>();
+        String previous = null;
+        for (int i = 0; i < visibleApps.size(); i++) {
+            String l = firstLetter(visibleApps.get(i).label);
+            if (!l.equals(previous)) {
+                letters.add(l);
+                segmentStarts.add(Integer.valueOf(i));
+                previous = l;
             }
-        });
-        alphabetView.setLetters(letters);
+        }
+        alphabetView.setLetters(letters, segmentStarts);
     }
 
     // ============================================================ pager
@@ -1499,6 +3338,11 @@ public class MainActivity extends Activity {
 
         void goToPage(final int target, boolean animate) {
             page = target;
+            if (target == 0) {
+                // Keyboard/focus belong to the list page only;
+                // never leave them up over the home page.
+                hideSearchKeyboard(true);
+            }
             if (snapAnimator != null) snapAnimator.cancel();
             final float from = offset;
             final float to = target * (float) getWidth();
@@ -1566,6 +3410,7 @@ public class MainActivity extends Activity {
                     directionLocked = true;
                     // Alphabet index owns its strip on the list page.
                     boolean onAlphabet = page == 1 && showAlphabet
+                            && !searchActive()
                             && downX > getWidth() * 0.90f;
                     horizontal = !onAlphabet
                             && Math.abs(dx) > Math.abs(dy);
@@ -1695,6 +3540,14 @@ public class MainActivity extends Activity {
         return bar.toString();
     }
 
+    private boolean yearProgressVisible() {
+        java.util.Calendar now = java.util.Calendar.getInstance();
+        int pct = (int) Math.floor(
+                now.get(java.util.Calendar.DAY_OF_YEAR) / 366.0 * 100.0);
+        return showYearProgress
+                && prefs.getInt(KEY_YIP_DISMISSED, -1) != pct;
+    }
+
     private void updateDayYearProgress() {
         java.util.Calendar now = java.util.Calendar.getInstance();
         if (dayProgressView != null) {
@@ -1735,15 +3588,49 @@ public class MainActivity extends Activity {
     }
 
     // ---- calendar widget (next event; READ_CALENDAR only when on) ----
-    private void updateCalendarWidget() {
+    private String calendarCacheDay() {
+        return new SimpleDateFormat("yyyy-MM-dd", Locale.ENGLISH)
+                .format(new Date());
+    }
+
+    /**
+     * Show today's cached calendar text immediately (first
+     * frame after rebuild/restart), or nothing at all --
+     * never an empty-but-visible placeholder row. The async
+     * query refreshes it in the background.
+     */
+    private void applyCachedCalendarText() {
         if (calendarView == null) return;
-        calendarView.setVisibility(
-                showCalendarWidget ? View.VISIBLE : View.GONE);
-        if (!showCalendarWidget) return;
-        if (checkSelfPermission(Manifest.permission.READ_CALENDAR)
+        if (!showCalendarWidget) {
+            calendarView.setVisibility(View.GONE);
+            return;
+        }
+        if (calendarText.isEmpty()) {
+            String cached = prefs.getString(KEY_CALENDAR_CACHE, "");
+            String prefix = calendarCacheDay() + "|";
+            if (cached != null && cached.startsWith(prefix)) {
+                calendarText = cached.substring(prefix.length());
+            }
+        }
+        if (!calendarText.isEmpty()) {
+            calendarView.setText(calendarText);
+            calendarView.setVisibility(View.VISIBLE);
+        } else if (checkSelfPermission(
+                Manifest.permission.READ_CALENDAR)
                 != PackageManager.PERMISSION_GRANTED) {
             calendarView.setText("Calendar");
             calendarView.setVisibility(View.VISIBLE);
+        } else {
+            calendarView.setVisibility(View.GONE);
+        }
+    }
+
+    private void updateCalendarWidget() {
+        if (calendarView == null) return;
+        applyCachedCalendarText();
+        if (!showCalendarWidget) return;
+        if (checkSelfPermission(Manifest.permission.READ_CALENDAR)
+                != PackageManager.PERMISSION_GRANTED) {
             return;
         }
         new Thread(new Runnable() {
@@ -1800,6 +3687,10 @@ public class MainActivity extends Activity {
                 mainHandler.post(new Runnable() {
                     @Override
                     public void run() {
+                        calendarText = result;
+                        prefs.edit().putString(KEY_CALENDAR_CACHE,
+                                calendarCacheDay() + "|" + result)
+                                .apply();
                         if (calendarView != null) {
                             calendarView.setText(result);
                             calendarView.setVisibility(showCalendarWidget
@@ -2131,6 +4022,9 @@ public class MainActivity extends Activity {
                 public void run() {
                     dragging = true;
                     homeDragActive = true;
+                    // Pill hides while dragging so the delete
+                    // zone at the bottom is fully visible.
+                    updateSearchPillVisibility();
                     fromIndex = homeAppsBox.indexOfChild(row);
                     targetIndex = fromIndex;
                     row.setAlpha(0.6f);
@@ -2222,6 +4116,7 @@ public class MainActivity extends Activity {
                     }
                     dragging = false;
                     homeDragActive = false;
+                    updateSearchPillVisibility();
                     row.setElevation(0f);
                     row.setTranslationY(0f);
                     for (int i = 0; i < homeAppsBox.getChildCount(); i++) {
@@ -2337,22 +4232,26 @@ public class MainActivity extends Activity {
     }
 
     private void openTasks() {
+        hideSearchKeyboard(true);
         tasksOpen = true;
         tasksOverlay.setVisibility(View.VISIBLE);
         tasksOverlay.bringToFront();
+        updateSearchPillVisibility();
         showTasks();
     }
 
     private void closeTasks() {
         tasksOpen = false;
         if (tasksOverlay != null) tasksOverlay.setVisibility(View.GONE);
+        updateSearchPillVisibility();
     }
 
     private void showTasks() {
         tasksContent.removeAllViews();
         LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
-        column.setPadding(0, statusBarHeightPx(), 0, navBarHeightPx());
+        // Same header top as Settings/Private Space (no gap).
+        column.setPadding(0, headerTopPaddingPx(), 0, navBarHeightPx());
         tasksContent.addView(column, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
@@ -2366,16 +4265,13 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         titleParams.setMargins(dp(10), dp(10), dp(10), dp(10));
         header.addView(title, titleParams);
-        TextView back = makeText("\u2190", 30f, fgColor());
-        back.setContentDescription("Back");
-        attachPressFade(back);
+        IconView back = makeBackIcon();
         back.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) { closeTasks(); }
         });
         FrameLayout.LayoutParams backParams = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
+                dp(44), dp(44));
         backParams.gravity = Gravity.LEFT | Gravity.CENTER_VERTICAL;
         backParams.leftMargin = dp(10);
         header.addView(back, backParams);
@@ -2643,6 +4539,14 @@ public class MainActivity extends Activity {
         if (entry == null) return;
         boolean started = startAppActivity(entry);
         if (!started) {
+            // Nothing opened, so there is no return trip to
+            // reopen the keyboard for (Private Space keeps its
+            // pending return-to-list keyboard).
+            if (!privateOpen) {
+                reopenSearchKeyboardOnReturn = false;
+                // No trip happened: unpark the pill.
+                releasePillHold(true);
+            }
             showToast("something went wrong");
             if (entry.user != null && privateOpen) refreshPrivateSpace();
         }
@@ -2670,21 +4574,86 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Reference app-list press: dismiss keyboard, clear search. */
-    private void clearSearchAndKeyboard() {
-        try {
-            InputMethodManager imm = (InputMethodManager)
-                    getSystemService(Context.INPUT_METHOD_SERVICE);
-            if (imm != null && getCurrentFocus() != null) {
-                imm.hideSoftInputFromWindow(
-                        getCurrentFocus().getWindowToken(), 0);
-            }
-        } catch (Exception ignored) { }
-        if (!searchQuery.isEmpty()) {
-            searchQuery = "";
-            if (searchView != null) searchView.setText("");
-            refreshVisibleApps();
+    /**
+     * Launching from the app list (row tap or Enter): dismiss
+     * the keyboard and drop focus ONLY. The query, results and
+     * scroll position stay exactly as they are — clearing here
+     * reset the list to the full A-Z in the moment before the
+     * launched app loaded. Coming back with the device Back
+     * button (or Recents) reopens the keyboard on the intact
+     * query; going back using Home clears the search instead
+     * (clearSearchForHome). The x in the pill also clears it.
+     */
+    private void dismissSearchKeyboardKeepingQuery() {
+        saveListScroll();
+        if (showSearchBar && searchQuery != null
+                && !searchQuery.trim().isEmpty()) {
+            reopenSearchKeyboardOnReturn = true;
+            // Park the pill at its above-keyboard height so
+            // Back return reveals it already in place.
+            armPillHold();
         }
+        hideSearchKeyboard(true);
+        updateAlphabetVisibility();
+    }
+
+    /**
+     * Home button/gesture navigation clears the search
+     * (Zannan): query, results and scroll reset to the full
+     * A-Z list, alphabet returns, keyboard closed, field
+     * unfocused, and any pending keyboard-reopen is cancelled
+     * so onResume cannot resurrect it. Overlay step-back in
+     * onNewIntent is preserved; this only resets search.
+     * Manual pager swipe home never calls this.
+     */
+    private void clearSearchForHome() {
+        // Home return: pill glides back to its resting place
+        // with the cleared search, no parked float, no jump.
+        releasePillHold(true);
+        reopenSearchKeyboardOnReturn = false;
+        restoreSearchFocusOnResume = false;
+        searchKeyboardSeenOpen = false;
+        listScrollRestorePending = false;
+        savedListIndex = -1;
+        searchQuery = "";
+        if (searchView != null
+                && searchView.getText() != null
+                && searchView.getText().length() > 0) {
+            // TextWatcher refreshes results + alphabet.
+            searchView.setText("");
+        }
+        hideSearchKeyboard(true);
+        refreshVisibleApps();
+        updateAlphabetVisibility();
+        if (appListView != null) appListView.setSelection(0);
+    }
+
+    /**
+     * Reopen the search keyboard on return from an app opened
+     * from search. Guarded: pill shown, query present, on the
+     * app-list page, no overlay open (Private Space keeps the
+     * flag pending until it closes back to the list), window
+     * focused. Cursor lands at the end of the query.
+     */
+    private void maybeReopenSearchKeyboard() {
+        if (!reopenSearchKeyboardOnReturn || !resumed) return;
+        if (!showSearchBar || searchQuery == null
+                || searchQuery.trim().isEmpty()) {
+            reopenSearchKeyboardOnReturn = false;
+            return;
+        }
+        if (settingsOpen || privateOpen || tasksOpen) return;
+        if (pager != null && pager.page != 1) return;
+        if (pendingInsetRebuild) return;
+        if (!hasWindowFocus()) return;
+        reopenSearchKeyboardOnReturn = false;
+        if (searchView != null && searchView.getText() != null) {
+            try {
+                searchView.setSelection(
+                        searchView.getText().length());
+            } catch (Exception ignored) { }
+        }
+        focusSearch();
     }
 
     private void showToast(String message) {
@@ -2752,6 +4721,7 @@ public class MainActivity extends Activity {
         menuOverlay.setAlpha(0f);
         menuOverlay.setVisibility(View.VISIBLE);
         menuOverlay.bringToFront();
+        updateSearchPillVisibility();
         menuOverlay.animate().alpha(1f).setDuration(200L).start();
     }
 
@@ -2780,6 +4750,7 @@ public class MainActivity extends Activity {
     private void closeMenu() {
         menuOpen = false;
         if (menuOverlay != null) menuOverlay.setVisibility(View.GONE);
+        updateSearchPillVisibility();
     }
 
     private void showAppMenu(final AppEntry entry) {
@@ -2913,11 +4884,13 @@ public class MainActivity extends Activity {
     // ============================================================ settings
 
     private void openSettings() {
+        hideSearchKeyboard(true);
         settingsStack.clear();
         settingsStack.add("main");
         settingsOpen = true;
         settingsOverlay.setVisibility(View.VISIBLE);
         settingsOverlay.bringToFront();
+        updateSearchPillVisibility();
         showSettingsPage("main", false);
     }
 
@@ -2925,6 +4898,7 @@ public class MainActivity extends Activity {
         settingsOpen = false;
         settingsStack.clear();
         if (settingsOverlay != null) settingsOverlay.setVisibility(View.GONE);
+        updateSearchPillVisibility();
     }
 
     private void settingsBack() {
@@ -2942,18 +4916,60 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Settings header (reference): root paddingTop = status-bar
-     * height, header row padding 10, back icon 30 at left 10,
-     * title 30sp margin 10 centred, spacer marginTop 20.
-     * The extra 11dp top offset calibrates the title glyph to
-     * Zannan's screenshot (title top ~88dp); see report.
+     * Top padding for Settings / Private Space / Tasks headers.
+     * The title glyph top aligns with the app-list first app
+     * glyph top (home clock glyph top + 14dp, the v1.4.9 top
+     * section), instead of the old stack of ignoring-visibility
+     * status-bar height + 11dp calibration + header padding 10 +
+     * title margin 10, which left the title glyph at ~99dp with
+     * an unwanted empty gap above it while the clock sat at
+     * ~61dp. Both sides use safeTopPx(), so the header tracks
+     * the cutout inset (status bar hidden) and the status-bar
+     * inset (shown) and never goes under either; Paint metrics
+     * track the chosen font. Title is fixed 30sp, so Font Size
+     * Medium/Large do not move or clip it.
+     */
+    private int headerTopPaddingPx() {
+        Paint paint = new Paint();
+        paint.setTypeface(typeface());
+        float clockPx = TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_SP, 25f,
+                getResources().getDisplayMetrics());
+        paint.setTextSize(clockPx);
+        Paint.FontMetrics clockFm = paint.getFontMetrics();
+        float clockGlyphTop = safeTopPx() + dp(5)
+                - clockFm.top - 0.71f * clockPx;
+        float titlePx = TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_SP, 30f,
+                getResources().getDisplayMetrics());
+        paint.setTextSize(titlePx);
+        Paint.FontMetrics titleFm = paint.getFontMetrics();
+        float titleGlyphOffset = -titleFm.top - 0.71f * titlePx;
+        // Header padding 10 + title margin 10 sit above the
+        // title view; align its glyph with clock glyph + 14dp.
+        float pad = clockGlyphTop + dp(14) - dp(20)
+                - titleGlyphOffset;
+        return Math.max(0, Math.round(pad));
+    }
+
+    /**
+     * Settings header: header row padding 10, back icon 30 at
+     * left 10, title 30sp margin 10 centred, spacer 20 below.
+     * Column top padding comes from headerTopPaddingPx() so
+     * there is no excess gap above the title/back arrow.
      */
     private LinearLayout settingsColumn(String title,
                                         View.OnClickListener backAction) {
+        return settingsColumn(title, backAction, 20);
+    }
+
+    private LinearLayout settingsColumn(String title,
+                                        View.OnClickListener backAction,
+                                        int spacerDp) {
         settingsContent.removeAllViews();
         LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
-        column.setPadding(0, statusBarHeightPx() + dp(11), 0, 0);
+        column.setPadding(0, headerTopPaddingPx(), 0, 0);
         settingsContent.addView(column, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
@@ -2969,13 +4985,10 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         titleParams.setMargins(dp(10), dp(10), dp(10), dp(10));
         header.addView(titleView, titleParams);
-        TextView back = makeText("\u2190", 30f, fgColor());
-        back.setContentDescription("Back");
-        attachPressFade(back);
+        IconView back = makeBackIcon();
         back.setOnClickListener(backAction);
         FrameLayout.LayoutParams backParams = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
+                dp(44), dp(44));
         backParams.gravity = Gravity.LEFT | Gravity.CENTER_VERTICAL;
         backParams.leftMargin = dp(10);
         header.addView(back, backParams);
@@ -2984,12 +4997,17 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         View spacer = new View(this);
         LinearLayout.LayoutParams spacerParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(20));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(spacerDp));
         column.addView(spacer, spacerParams);
         return column;
     }
 
-    /** Scrollable settings body: marginTop 30, marginBottom 10. */
+    /**
+     * Scrollable settings body: no top margin (the 20dp spacer
+     * under the header is the only gap before the first item;
+     * a former extra 30dp margin made 50dp of empty space),
+     * marginBottom 10.
+     */
     private LinearLayout settingsScrollBody(LinearLayout column,
                                             boolean flexEnd) {
         ScrollView scroll = new ScrollView(this);
@@ -3005,7 +5023,6 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0);
         scrollParams.weight = 1f;
-        scrollParams.topMargin = dp(30);
         scrollParams.bottomMargin = dp(10);
         column.addView(scroll, scrollParams);
         return body;
@@ -3093,19 +5110,23 @@ public class MainActivity extends Activity {
     }
 
     private void showSettingsMain() {
+        // Main page only: no spacer under the header and items
+        // stack from the top. The former bottom-anchored flex
+        // left a ~320dp empty band between the title and the
+        // first item. Sub-pages/Private/Tasks keep the shared
+        // 20dp spacer and their v1.4.11 geometry.
         LinearLayout column = settingsColumn("Settings",
                 new View.OnClickListener() {
                     @Override
                     public void onClick(View v) { settingsBack(); }
-                });
-        LinearLayout body = settingsScrollBody(column, true);
+                }, 0);
+        LinearLayout body = settingsScrollBody(column, false);
         String[] labels = {
-                "Launcher Preferences", "Change Theme", "Icon Packs",
-                "Choose Font", "Font Size", "More", "Upgrade to Pro"
+                "Launcher Preferences", "Change Theme",
+                "Choose Font", "Font Size", "More"
         };
         final String[] sections = {
-                "prefs", "theme", "icons", "font", "fontsize",
-                "more", "pro"
+                "prefs", "theme", "font", "fontsize", "more"
         };
         for (int i = 0; i < labels.length; i++) {
             final String section = sections[i];
@@ -3121,17 +5142,14 @@ public class MainActivity extends Activity {
                 addSectionOptions(body, section);
             }
         }
-        // Feedback is pinned below the scroll area, then nav spacer.
-        LinearLayout feedbackBox = new LinearLayout(this);
-        feedbackBox.setOrientation(LinearLayout.VERTICAL);
-        mainSettingsItem(feedbackBox, "Feedback",
+        // Feedback sits in the stack as the sixth item;
+        // pinning it to the bottom recreated a large empty
+        // band between it and the items above.
+        mainSettingsItem(body, "Feedback",
                 new View.OnClickListener() {
                     @Override
                     public void onClick(View v) { sendFeedback(); }
                 });
-        column.addView(feedbackBox, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
         View navSpacer = new View(this);
         column.addView(navSpacer, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, navBarHeightPx() + dp(9)));
@@ -3159,7 +5177,7 @@ public class MainActivity extends Activity {
                     false, new View.OnClickListener() {
                         @Override
                         public void onClick(View v) {
-                            requestDefaultHome();
+                            openDefaultLauncherSettings();
                         }
                     });
             addToggleRow(body, showClock, "Clock", new ToggleAction() {
@@ -3225,7 +5243,9 @@ public class MainActivity extends Activity {
                 @Override public void run(boolean on) {
                     showSearchBar = on;
                     prefs.edit().putBoolean(KEY_SHOW_SEARCH, on).apply();
-                    if (!on) searchQuery = "";
+                    // Query is kept (only the pill x clears it);
+                    // while the pill is hidden it does not filter
+                    // the list or hide the alphabet.
                     postRebuild();
                 }
             });
@@ -3362,15 +5382,18 @@ public class MainActivity extends Activity {
                                 themeChoice = theme[0];
                                 prefs.edit().putString(KEY_THEME,
                                         themeChoice).apply();
-                                postRebuild();
+                                // Synchronous, not posted: a posted
+                                // rebuild let the navigation bar /
+                                // bottom safe area change a frame
+                                // (or more) before the screen, with
+                                // a black window-background flash
+                                // between. Bars, window background
+                                // and content now change in one
+                                // main-thread pass (see buildUI).
+                                rebuildUI();
                             }
                         });
             }
-        } else if ("icons".equals(section)) {
-            settingsMessage(body,
-                    "TakeBack is text-only by design. There are no icons "
-                            + "on the home screen or in the app list, so no "
-                            + "icon packs are needed.");
         } else if ("font".equals(section)) {
             String[][] options = {
                     {"roboto", "Roboto (default)"},
@@ -3429,26 +5452,21 @@ public class MainActivity extends Activity {
                     false, new View.OnClickListener() {
                         @Override
                         public void onClick(View v) {
-                            requestDefaultHome();
+                            openDefaultLauncherSettings();
                         }
                     });
-            secondaryRow(body, "Private Space", false,
-                    new View.OnClickListener() {
-                        @Override
-                        public void onClick(View v) { openPrivateSpace(); }
-                    });
-        } else if ("pro".equals(section)) {
-            settingsMessage(body,
-                    "Everything in TakeBack is free. There is no Pro "
-                            + "version and nothing to upgrade.");
+            // No Private Space row here: it lives only as the
+            // last row of the app list (Zannan). Everything is
+            // free, so there is no Upgrade to Pro item either,
+            // and no Icon Packs item — the list is text-only.
         }
     }
 
     private void showSettingsPage(String pageId, boolean unused) {
         if ("main".equals(pageId) || "prefs".equals(pageId)
-                || "theme".equals(pageId) || "icons".equals(pageId)
+                || "theme".equals(pageId)
                 || "font".equals(pageId) || "fontsize".equals(pageId)
-                || "more".equals(pageId) || "pro".equals(pageId)) {
+                || "more".equals(pageId)) {
             if (!"main".equals(pageId)) expandedSection = pageId;
             showSettingsMain();
         } else if ("hiddenapps".equals(pageId)) {
@@ -3489,7 +5507,7 @@ public class MainActivity extends Activity {
         } else if ("about".equals(pageId)) {
             LinearLayout body = settingsShell("About", 0f);
             settingsMessage(body,
-                    "TakeBack\nVersion 1.4.1\n\nA minimalist text-only "
+                    "TakeBack\nVersion 1.4.21\n\nA minimalist text-only "
                             + "launcher. Swipe left for all apps, swipe "
                             + "right to come home. Long-press the home "
                             + "screen for Settings.");
@@ -3575,33 +5593,71 @@ public class MainActivity extends Activity {
                 && getPackageName().equals(info.activityInfo.packageName);
     }
 
-    private void requestDefaultHome() {
-        if (isDefaultHome()) {
-            showToast("TakeBack is already your default launcher");
-            return;
-        }
-        try {
-            if (Build.VERSION.SDK_INT >= 29) {
-                RoleManager rm = (RoleManager)
-                        getSystemService(Context.ROLE_SERVICE);
-                if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_HOME)
-                        && !rm.isRoleHeld(RoleManager.ROLE_HOME)) {
-                    startActivityForResult(
-                            rm.createRequestRoleIntent(RoleManager.ROLE_HOME),
-                            REQ_HOME_ROLE);
-                    return;
-                }
-            }
-        } catch (Exception ignored) { }
-        try {
-            startActivity(new Intent(Settings.ACTION_HOME_SETTINGS));
-        } catch (Exception e) {
+    /**
+     * Default-launcher option (Settings > Launcher Preferences
+     * and More, the home-screen link, Private Space guidance):
+     * open Android's Settings for changing the launcher — the
+     * Home app list — directly, whether or not TakeBack is
+     * currently the default (Zannan, v1.4.21). No ROLE_HOME
+     * dialogue and no alert: the settings list is where he
+     * picks TakeBack or another launcher either way.
+     *
+     * Fallbacks only if that settings screen is missing on
+     * this device: Manage Default Apps, then main Settings,
+     * then a toast. The pending flag + was-default snapshot
+     * let the return path refresh labels and toast only if
+     * TakeBack actually became the default during the trip.
+     */
+    private void openDefaultLauncherSettings() {
+        wasDefaultHomeBeforeCheck = isDefaultHome();
+        defaultHomeCheckPending = true;
+        String[] actions = {
+                Settings.ACTION_HOME_SETTINGS,
+                Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS,
+                Settings.ACTION_SETTINGS
+        };
+        for (String action : actions) {
             try {
-                startActivity(new Intent(Settings.ACTION_SETTINGS));
-            } catch (Exception e2) {
-                showToast("Open Settings \u2192 Apps \u2192 Default apps "
-                        + "\u2192 Home app");
+                startActivityForResult(new Intent(action),
+                        REQ_HOME_SETTINGS);
+                return;
+            } catch (Exception ignored) {
+                // Screen missing here; try the next fallback.
             }
+        }
+        defaultHomeCheckPending = false;
+        showToast("Couldn't open launcher settings");
+    }
+
+    /** Return from Android's Home app settings, by Back
+     *  (activity result) or by Home (onResume): refresh the
+     *  default-launcher labels once, toast only if TakeBack
+     *  became the default during the trip, and refresh
+     *  Private Space guidance if it is open. */
+    private void finishDefaultHomeCheck() {
+        if (!defaultHomeCheckPending) return;
+        defaultHomeCheckPending = false;
+        refreshDefaultHomeUi();
+        if (!wasDefaultHomeBeforeCheck && isDefaultHome()) {
+            showToast("TakeBack is now your default launcher");
+        }
+        if (privateOpen) refreshPrivateSpace();
+    }
+
+    /** Refresh default-launcher labels after returning from
+     *  Android's Home app settings: home link visibility and,
+     *  if Settings is open, its current page (expanded section
+     *  preserved) so "Set as Default Launcher" /
+     *  "Default Launcher \u2022" matches reality. */
+    private void refreshDefaultHomeUi() {
+        if (setDefaultView != null) {
+            setDefaultView.setVisibility(
+                    isDefaultHome() ? View.GONE : View.VISIBLE);
+        }
+        if (settingsOpen && !settingsStack.isEmpty()) {
+            showSettingsPage(
+                    settingsStack.get(settingsStack.size() - 1),
+                    false);
         }
     }
 
@@ -3614,16 +5670,36 @@ public class MainActivity extends Activity {
     // system authentication prompt. Private apps never enter allApps.
 
     private void openPrivateSpace() {
+        // Opened from a search (Enter or the Private Space
+        // result row): closing it back to the app list with
+        // Back reopens the keyboard on the intact query.
+        if (showSearchBar && searchQuery != null
+                && !searchQuery.trim().isEmpty()) {
+            reopenSearchKeyboardOnReturn = true;
+            armPillHold();
+        }
+        hideSearchKeyboard(true);
         privateOpen = true;
         privateOverlay.setVisibility(View.VISIBLE);
         privateOverlay.bringToFront();
+        updateSearchPillVisibility();
         refreshPrivateSpace();
     }
 
     private void closePrivateSpace() {
         privateOpen = false;
         if (privateOverlay != null) privateOverlay.setVisibility(View.GONE);
+        updateSearchPillVisibility();
         if (privateContent != null) privateContent.removeAllViews();
+        // Back (or back arrow) to the app list after opening
+        // Private Space from search: keyboard reopens. Home
+        // navigation cleared the flag before calling this.
+        if (reopenSearchKeyboardOnReturn) {
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() { maybeReopenSearchKeyboard(); }
+            });
+        }
     }
 
     private LinearLayout privateShell() {
@@ -3643,10 +5719,33 @@ public class MainActivity extends Activity {
         return body;
     }
 
+    /** Private app/action text inside the overlay: full theme
+     *  foreground, same as normal app rows. */
+    private int privateTextColor() { return fgColor(); }
+
+    /** "Private Space" row in the main app list: grey — theme
+     *  foreground blended 38% toward the background, so it is
+     *  clearly dimmer than app names on every theme (mutedColor
+     *  equals fg on most themes, so it cannot be used here).
+     *  Black theme #FFFFFF -> #9E9E9E; White theme #000000 ->
+     *  #616161. Scrub dimming still multiplies row alpha. */
+    private int privateSpaceRowColor() {
+        int fg = fgColor();
+        int bg = bgColor();
+        float t = 0.38f;
+        int r = Math.round(Color.red(fg)
+                + (Color.red(bg) - Color.red(fg)) * t);
+        int g = Math.round(Color.green(fg)
+                + (Color.green(bg) - Color.green(fg)) * t);
+        int b = Math.round(Color.blue(fg)
+                + (Color.blue(bg) - Color.blue(fg)) * t);
+        return Color.rgb(r, g, b);
+    }
+
     private void privateRow(LinearLayout body, String label,
                             View.OnClickListener listener,
                             View.OnLongClickListener longListener) {
-        TextView row = makeText(label, primarySp(), fgColor());
+        TextView row = makeText(label, primarySp(), privateTextColor());
         row.setSingleLine(true);
         row.setEllipsize(TextUtils.TruncateAt.END);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -3684,6 +5783,13 @@ public class MainActivity extends Activity {
             return;
         }
         privateHandle = handle;
+        if (!isDefaultHome()) {
+            // Profile can be enumerated before the role is held,
+            // but Android only lets the foreground default
+            // launcher toggle quiet mode. Guide, don't fail.
+            showPrivateUnavailable(body, true);
+            return;
+        }
         if (isPrivateQuiet(handle)) {
             privateMessage(body, "Private Space is locked.\n"
                     + "Unlock to see your private apps.");
@@ -3696,7 +5802,9 @@ public class MainActivity extends Activity {
         List<AppEntry> apps = loadPrivateApps(handle);
         if (apps == null) {
             privateMessage(body, "Private Space is locked.\n"
-                    + "Unlock to see your private apps.");
+                    + "Unlock to see your private apps."
+                    + (privateDiagnostic.isEmpty() ? ""
+                            : "\n\nDetail: " + privateDiagnostic));
             privateRow(body, "Unlock", new View.OnClickListener() {
                 @Override
                 public void onClick(View v) { unlockPrivateSpace(); }
@@ -3752,7 +5860,7 @@ public class MainActivity extends Activity {
                             + "Space again.");
             privateRow(body, "Set as Default", new View.OnClickListener() {
                 @Override
-                public void onClick(View v) { requestDefaultHome(); }
+                public void onClick(View v) { openDefaultLauncherSettings(); }
             }, null);
         } else {
             privateMessage(body,
@@ -3770,6 +5878,26 @@ public class MainActivity extends Activity {
     }
 
     private void openPrivacySettings() {
+        // Official route when available (API 35+, default home):
+        // LauncherApps.getPrivateSpaceSettingsIntent() via
+        // reflection (compiling against SDK 34).
+        if (Build.VERSION.SDK_INT >= 35 && isDefaultHome()) {
+            try {
+                LauncherApps launcherApps = (LauncherApps)
+                        getSystemService(Context.LAUNCHER_APPS_SERVICE);
+                if (launcherApps != null) {
+                    Object sender = launcherApps.getClass()
+                            .getMethod("getPrivateSpaceSettingsIntent")
+                            .invoke(launcherApps);
+                    if (sender instanceof android.content.IntentSender) {
+                        startIntentSenderForResult(
+                                (android.content.IntentSender) sender,
+                                0, null, 0, 0, 0);
+                        return;
+                    }
+                }
+            } catch (Throwable ignored) { }
+        }
         String[] actions = {
                 Settings.ACTION_PRIVACY_SETTINGS,
                 Settings.ACTION_SECURITY_SETTINGS,
@@ -3784,6 +5912,23 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) { }
         }
         showToast("Open Settings \u2192 Security & privacy \u2192 Private space");
+    }
+
+    /** One-line state for diagnostics: default-home role,
+     *  ACCESS_HIDDEN_PROFILES grant, quiet state, API level. */
+    private String privateStateDetail(UserHandle handle) {
+        boolean perm = false;
+        try {
+            perm = checkSelfPermission(
+                    "android.permission.ACCESS_HIDDEN_PROFILES")
+                    == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable ignored) { }
+        Boolean quiet = handle == null ? null : tryPrivateQuiet(handle);
+        return "defaultHome=" + isDefaultHome()
+                + ", hiddenProfilesPerm=" + perm
+                + ", quiet=" + (quiet == null ? "unknown" : quiet)
+                + ", Android " + Build.VERSION.RELEASE
+                + " (API " + Build.VERSION.SDK_INT + ")";
     }
 
     private UserHandle findPrivateUser() {
@@ -3896,6 +6041,8 @@ public class MainActivity extends Activity {
         try {
             infos = launcherApps.getActivityList(null, handle);
         } catch (Throwable e) {
+            privateDiagnostic = "getActivityList: " + describeError(e)
+                    + "; " + privateStateDetail(handle);
             return null;
         }
         if (infos == null) return new ArrayList<AppEntry>();
@@ -3943,34 +6090,54 @@ public class MainActivity extends Activity {
             return;
         }
         privateHandle = handle;
-        boolean requested = false;
+        if (!isDefaultHome()) {
+            refreshPrivateSpace(); // shows Set as Default guidance
+            return;
+        }
+        if (!isPrivateQuiet(handle)) {
+            refreshPrivateSpace(); // already unlocked
+            return;
+        }
+        boolean credentialNeeded = false;
         String error = "";
         try {
             UserManager userManager = (UserManager)
                     getSystemService(Context.USER_SERVICE);
             if (userManager != null) {
-                requested = userManager.requestQuietModeEnabled(false, handle);
+                // Android docs: returns FALSE if the user's
+                // credential is needed to turn off quiet mode —
+                // the system confirm-credential screen is shown.
+                // False is the normal locked-with-PIN/biometric
+                // path, NOT a refusal. True = no credential was
+                // needed and quiet mode is being turned off.
+                credentialNeeded = !userManager
+                        .requestQuietModeEnabled(false, handle);
             } else {
                 error = "UserManager unavailable";
             }
         } catch (Throwable e) {
-            error = describeError(e);
+            // SecurityException here = caller is not the
+            // foreground default launcher; IllegalArgument =
+            // handle is not a profile.
+            error = describeError(e) + "; " + privateStateDetail(handle);
         }
-        if (!requested) {
-            showToast("Couldn't unlock Private Space"
-                    + (error.isEmpty()
-                            ? " (Android refused the unlock request)"
-                            : " (" + error + ")"));
+        if (!error.isEmpty()) {
+            showToast("Couldn't unlock Private Space (" + error + ")");
             refreshPrivateSpace();
-        } else if (!isPrivateQuiet(handle)) {
-            refreshPrivateSpace();
-        } else {
+            return;
+        }
+        // Credential prompt (or unlock) is in progress. Do not
+        // toast an error and do not rebuild the overlay under
+        // the system prompt. PROFILE_AVAILABLE broadcast and
+        // onResume refresh on return; delayed rechecks cover a
+        // prompt that completes without either.
+        for (long delay : new long[] { 1200L, 3000L, 6000L }) {
             mainHandler.postDelayed(new Runnable() {
                 @Override
                 public void run() {
-                    if (privateOpen) refreshPrivateSpace();
+                    if (privateOpen && resumed) refreshPrivateSpace();
                 }
-            }, 1200);
+            }, delay);
         }
     }
 
@@ -4008,11 +6175,16 @@ public class MainActivity extends Activity {
                 if (privateOpen) refreshPrivateSpace();
             }
         }, 900);
+        if (!requested && handle != null
+                && Boolean.TRUE.equals(tryPrivateQuiet(handle))) {
+            requested = true; // already locked; nothing to do
+        }
         if (!requested) {
-            showToast("Couldn't lock Private Space"
+            showToast("Couldn't lock Private Space ("
                     + (lockError.isEmpty()
-                            ? " (Android refused the lock request)"
-                            : " (" + lockError + ")"));
+                            ? "request returned false; "
+                                    + privateStateDetail(handle)
+                            : lockError) + ")");
             mainHandler.postDelayed(new Runnable() {
                 @Override
                 public void run() {

@@ -16,12 +16,19 @@
         tools:ignore="ProtectedPermissions"
         xmlns:tools="http://schemas.android.com/tools" />
     <uses-permission android:name="android.permission.EXPAND_STATUS_BAR" />
+    <!-- Alphabet scrub tick haptic (effectTick). -->
+    <uses-permission android:name="android.permission.VIBRATE" />
 
     <!-- Package visibility: launchable apps -->
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <!-- Voice search: system recognizer does the recording,
+             so no RECORD_AUDIO permission is needed. -->
+        <intent>
+            <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
         </intent>
     </queries>
 

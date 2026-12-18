@@ -17,9 +17,14 @@ and the few apps you actually use, as plain text on black.
   at the bottom to remove. Unlimited, everything is free.
 - **App list:** swipe left from home with a continuous
   finger-following slide. Text-only A–Z list with an alphabet index
-  on the right edge (scrub bubble while dragging), optional search
-  bar, long-press for favourites / hide / rename / app info /
+  on the right edge (scrub bubble while dragging), long-press for
+  favourites / hide / rename / app info /
   uninstall. Swipe right or Back returns home.
+- **Search:** one fixed floating bottom pill shared by home and
+  the app list — it stays in place while swiping between them.
+  Tapping it on home slides to the app list with search focused;
+  type or tap the mic for voice search. Can be hidden in
+  Launcher Preferences.
 - **Gestures:** fling down for notifications, double-tap to lock
   (optional accessibility service, lock only — reads no content).
 - **Home widgets (all optional, off by default):** day/year
@@ -53,4 +58,4 @@ Min SDK 26, target SDK 34.
 
 ## Version
 
-v1.4.2
+v1.4.21
