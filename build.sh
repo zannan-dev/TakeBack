@@ -11,8 +11,8 @@ BT="$SDK/build-tools/34.0.0"
 ANDROID_JAR="$SDK/platforms/android-34/android.jar"
 BUILD="$PROJECT/build"
 OUT="${OUT:-$BUILD/TakeBack.apk}"
-VERSION_CODE=20
-VERSION_NAME=1.4.15
+VERSION_CODE=24
+VERSION_NAME=1.4.19
 rm -rf "$BUILD/gen" "$BUILD/classes" "$BUILD/dex"
 mkdir -p "$BUILD/gen" "$BUILD/classes" "$BUILD/dex" "$(dirname "$OUT")"
 "$BT/aapt2" compile --dir "$PROJECT/res" -o "$BUILD/compiled.zip"
