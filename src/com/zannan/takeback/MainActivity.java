@@ -154,7 +154,7 @@ public class MainActivity extends Activity {
     private static final String ID_CALLS = "calls";
     private static final String ID_TASKS = "tasks";
     private static final String PKG_TASKS = "com.google.android.apps.tasks";
-    private static final int REQ_HOME_ROLE = 41;
+    private static final int REQ_HOME_SETTINGS = 41;
 
     // ------------------------------------------------------------ model
 
@@ -258,7 +258,7 @@ public class MainActivity extends Activity {
     private int savedListIndex = -1;
     private int savedListTopPx = 0;
     private boolean listScrollRestorePending = false;
-    // Default-launcher chooser/settings round trip: refresh the
+    // Default-launcher settings round trip: refresh the
     // Settings label on return, and only toast "now your
     // default" if it actually changed during the trip.
     private boolean defaultHomeCheckPending = false;
@@ -333,6 +333,54 @@ public class MainActivity extends Activity {
         public void run() {
             if (pillHoldActive && imeBottomPx == 0) {
                 releasePillHold(true);
+            }
+        }
+    };
+    // Pill lift invariant (v1.4.20): Zannan's precise report
+    // on v1.4.19 was correct -> UP above correct -> back to
+    // correct on Back return: an overshoot, i.e. two lifts
+    // briefly added. Candidates in the v1.4.19 code, all
+    // closed by making applyPillTranslation() the single
+    // source of truth with a hard cap (effectiveImePx):
+    //  - onProgress used max(held, progress) with NO upper
+    //    clamp, so any transient progress/final inset above
+    //    the held height (keyboard taller for a frame,
+    //    suggestion strip, inset dispatched with extra
+    //    height) lifted the pill above its parked place,
+    //    then onEnd settled it back down.
+    //  - onImeInsetChanged could unpark immediately on the
+    //    final-inset dispatch (before onPrepare), removing
+    //    the parked clamp and racing the fallback animator
+    //    against the system inset animation.
+    //  - pillTranslationForIme used the LIVE safe-area
+    //    bottom as its base while the layout margin was
+    //    frozen at build time; if the safe bottom changed
+    //    while the keyboard opened, the difference was
+    //    added to the lift.
+    //  - adjustResize can shrink the root height as the
+    //    keyboard opens; a bottom-anchored pill then rises
+    //    with the layout AND with translationY (double
+    //    lift), settling back when the height restores.
+    // Now: while parked the effective IME is exactly the
+    // held height whatever progress/final/fallback report;
+    // while opening it is clamped to the final inset; the
+    // translation base is the frozen layout margin; and
+    // root-height shrink is compensated in translationY.
+    // No event order can push the pill above its final
+    // above-keyboard position.
+    private int pillBaseMarginPx = 0;
+    private int pillRootFullHeightPx = 0;
+    private final Runnable pillHoldFallbackCheck = new Runnable() {
+        @Override
+        public void run() {
+            // No inset animation ran (API < 30, or the inset
+            // changed while paused): the keyboard is already
+            // up under the parked pill, so unpark with a
+            // glide to the real inset. If an animation is
+            // running, its onEnd unparks instead.
+            if (pillHoldActive && imeBottomPx > 0
+                    && !imeAnimationRunning) {
+                unparkPillGlideToFinal();
             }
         }
     };
@@ -494,8 +542,9 @@ public class MainActivity extends Activity {
             });
         }
         if (defaultHomeCheckPending) {
-            defaultHomeCheckPending = false;
-            refreshDefaultHomeUi();
+            // Returned from Android's Home app settings via
+            // Home (no activity result) rather than Back.
+            finishDefaultHomeCheck();
         }
         if (pendingInsetRebuild && imeBottomPx == 0
                 && (searchView == null || !searchView.hasFocus())) {
@@ -616,16 +665,9 @@ public class MainActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode,
                                     Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQ_HOME_ROLE) {
-            defaultHomeCheckPending = false;
-            refreshDefaultHomeUi();
-            if (!wasDefaultHomeBeforeCheck && isDefaultHome()) {
-                showToast("TakeBack is now your default launcher");
-            }
-            // Already default: Android's dialogue returns
-            // instantly with no UI. No alert, no Settings
-            // navigation (Zannan) — nothing happens.
-            if (privateOpen) refreshPrivateSpace();
+        if (requestCode == REQ_HOME_SETTINGS) {
+            // Back from Android's Home app settings.
+            finishDefaultHomeCheck();
         }
         if (requestCode == REQ_VOICE) {
             boolean filled = false;
@@ -1004,6 +1046,31 @@ public class MainActivity extends Activity {
         pendingInsetRebuild = false;
         root = new FrameLayout(this);
         root.setBackgroundColor(bgColor());
+        // If adjustResize shrinks the root as the keyboard
+        // opens, the bottom-anchored pill would rise with
+        // the layout on top of its translationY lift (the
+        // v1.4.19 overshoot). Track the full height and
+        // re-apply the translation on every height change
+        // so applyPillTranslation can compensate the shrink
+        // in the same frame it happens.
+        root.addOnLayoutChangeListener(
+                new View.OnLayoutChangeListener() {
+                    @Override
+                    public void onLayoutChange(View v, int left,
+                            int top, int right, int bottom,
+                            int oldLeft, int oldTop,
+                            int oldRight, int oldBottom) {
+                        int height = bottom - top;
+                        if (height <= 0
+                                || height == oldBottom - oldTop) {
+                            return;
+                        }
+                        if (imeBottomPx == 0 && !pillHoldActive) {
+                            pillRootFullHeightPx = height;
+                        }
+                        applyPillTranslation();
+                    }
+                });
 
         pager = new PagerLayout(this);
         homePage = buildHomePage();
@@ -1048,9 +1115,15 @@ public class MainActivity extends Activity {
             pillParams.gravity = Gravity.BOTTOM
                     | Gravity.CENTER_HORIZONTAL;
             pillParams.bottomMargin = safeBottomPx() + dp(36);
-            searchPill.setTranslationY(
-                    pillTranslationForIme(imeAnimatedPx));
+            // Freeze the translation base to this exact
+            // margin: using the live safe-area bottom later
+            // would add any safe-inset change during the
+            // keyboard animation to the lift (overshoot).
+            pillBaseMarginPx = pillParams.bottomMargin;
             root.addView(searchPill, pillParams);
+            // Through the single clamped path (incl. root
+            // shrink compensation), never a direct set.
+            applyPillTranslation();
         } else {
             searchPill = null;
             searchView = null;
@@ -1263,21 +1336,15 @@ public class MainActivity extends Activity {
                                 List<WindowInsetsAnimation> running) {
                             imeAnimatedPx = insets.getInsets(
                                     WindowInsets.Type.ime()).bottom;
-                            // Parked pill: the returning
-                            // keyboard's inset animates up
-                            // from 0 underneath it; never let
-                            // that drag the pill down first.
-                            if (pillHoldActive) {
-                                imeAnimatedPx = Math.max(
-                                        imeAnimatedPx,
-                                        pillHeldImePx);
-                            }
+                            // Parked pill: effectiveImePx()
+                            // pins the lift to exactly the
+                            // held height, so the returning
+                            // keyboard can neither drag the
+                            // pill down nor push it above its
+                            // parked place (v1.4.19 used
+                            // max(held, progress) with no
+                            // upper clamp: the overshoot).
                             applyPillTranslation();
-                            if (alphabetView != null) {
-                                alphabetView.imeBottomPx =
-                                        imeAnimatedPx;
-                                alphabetView.invalidate();
-                            }
                             return insets;
                         }
 
@@ -1290,24 +1357,17 @@ public class MainActivity extends Activity {
                                 if (pillHoldActive
                                         && imeBottomPx > 0) {
                                     // Keyboard has arrived under
-                                    // the parked pill: unpark at
-                                    // the real inset, no movement
-                                    // beyond the tiny difference.
-                                    pillHoldActive = false;
-                                    pillHeldImePx = 0;
-                                    pillHoldSawImeOnReturn = false;
-                                    mainHandler.removeCallbacks(
-                                            pillHoldSettle);
-                                }
-                                imeAnimatedPx = pillHoldActive
-                                        ? Math.max(imeBottomPx,
-                                                pillHeldImePx)
-                                        : imeBottomPx;
-                                applyPillTranslation();
-                                if (alphabetView != null) {
-                                    alphabetView.imeBottomPx =
-                                            imeAnimatedPx;
-                                    alphabetView.invalidate();
+                                    // the parked pill: unpark and
+                                    // glide from the held height
+                                    // to the real inset, so even
+                                    // a keyboard-height change
+                                    // cannot step the pill.
+                                    unparkPillGlideToFinal();
+                                } else {
+                                    imeAnimatedPx = pillHoldActive
+                                            ? pillHeldImePx
+                                            : imeBottomPx;
+                                    applyPillTranslation();
                                 }
                             }
                         }
@@ -1519,7 +1579,7 @@ public class MainActivity extends Activity {
         attachPressFade(setDefaultView);
         setDefaultView.setOnClickListener(new View.OnClickListener() {
             @Override
-            public void onClick(View v) { requestDefaultHome(); }
+            public void onClick(View v) { openDefaultLauncherSettings(); }
         });
         header.addView(setDefaultView, wrap());
         View.OnLongClickListener widgetLongPress =
@@ -1844,29 +1904,105 @@ public class MainActivity extends Activity {
      * glides with the keyboard in one continuous motion.
      */
     private float pillTranslationForIme(int imePx) {
-        int base = safeBottomPx() + dp(36);
+        // Frozen base = the pill's actual layout margin.
+        // The live safe-area bottom can change while the
+        // keyboard opens; using it here added that change
+        // to the lift on top of the frozen margin.
+        int base = pillBaseMarginPx > 0
+                ? pillBaseMarginPx : safeBottomPx() + dp(36);
         int target = Math.max(base, imePx + dp(12));
         return -(target - base);
     }
 
+    /**
+     * The one IME value the pill (and alphabet band) may be
+     * positioned from, hard-capped so no event order can
+     * lift the pill above its final above-keyboard place:
+     * parked -> exactly the held height, whatever progress,
+     * final dispatch or fallback animator report; opening /
+     * open -> at most the final inset; dismissing (final
+     * inset already 0) -> the descending animated value.
+     */
+    private int effectiveImePx() {
+        int ime;
+        if (pillHoldActive) {
+            ime = pillHeldImePx;
+        } else if (imeBottomPx > 0) {
+            ime = Math.min(imeAnimatedPx, imeBottomPx);
+        } else {
+            ime = imeAnimatedPx;
+        }
+        return Math.max(0, ime);
+    }
+
     private void applyPillTranslation() {
+        int effective = effectiveImePx();
         if (searchPill != null) {
-            searchPill.setTranslationY(
-                    pillTranslationForIme(imeAnimatedPx));
+            float translation =
+                    pillTranslationForIme(effective);
+            // adjustResize root shrink: the bottom-anchored
+            // layout already rose by the shrink, so give
+            // that much translation back instead of lifting
+            // twice. Capped at the IME height: only
+            // keyboard-caused shrink is compensated.
+            if (root != null && pillRootFullHeightPx > 0
+                    && root.getHeight() > 0
+                    && root.getHeight()
+                            < pillRootFullHeightPx) {
+                int shrink = pillRootFullHeightPx
+                        - root.getHeight();
+                translation += Math.min(shrink,
+                        Math.max(effective, imeBottomPx));
+            }
+            searchPill.setTranslationY(translation);
+        }
+        if (alphabetView != null) {
+            alphabetView.imeBottomPx = effective;
+            alphabetView.invalidate();
         }
     }
 
     /** Park the pill at its current above-keyboard height. */
     private void armPillHold() {
+        // Already parked: keep the original held height.
+        // Re-arming in onPause read the raw animated inset,
+        // which the launch-time keyboard hide may already
+        // have lowered, parking the pill below its place.
+        if (pillHoldActive) return;
         if (imeAnimatedPx <= 0) return;
         pillHoldActive = true;
-        pillHeldImePx = imeAnimatedPx;
+        // Never park above the known final inset.
+        pillHeldImePx = imeBottomPx > 0
+                ? Math.min(imeAnimatedPx, imeBottomPx)
+                : imeAnimatedPx;
+        if (pillHeldImePx <= 0) {
+            pillHoldActive = false;
+            return;
+        }
         pillHoldSawImeOnReturn = false;
         if (pillInsetAnimator != null) {
             pillInsetAnimator.cancel();
             pillInsetAnimator = null;
         }
         applyPillTranslation();
+    }
+
+    /**
+     * Keyboard has arrived under the parked pill: unpark
+     * starting from exactly the held height and glide to
+     * the real inset. Identical heights (the normal case)
+     * mean zero movement; a changed keyboard height glides
+     * instead of stepping up or down in one frame.
+     */
+    private void unparkPillGlideToFinal() {
+        int fromPx = pillHeldImePx;
+        pillHoldActive = false;
+        pillHeldImePx = 0;
+        pillHoldSawImeOnReturn = false;
+        mainHandler.removeCallbacks(pillHoldSettle);
+        mainHandler.removeCallbacks(pillHoldFallbackCheck);
+        imeAnimatedPx = fromPx;
+        animateDisplayedImeTo(imeBottomPx);
     }
 
     /**
@@ -1877,12 +2013,18 @@ public class MainActivity extends Activity {
      */
     private void releasePillHold(boolean animateDown) {
         if (!pillHoldActive) return;
+        int fromPx = pillHeldImePx;
         pillHoldActive = false;
         pillHeldImePx = 0;
         pillHoldSawImeOnReturn = false;
         mainHandler.removeCallbacks(pillHoldSettle);
-        if (animateDown && imeBottomPx == 0) {
-            animateDisplayedImeTo(0);
+        mainHandler.removeCallbacks(pillHoldFallbackCheck);
+        if (animateDown) {
+            // Glide from the held height to wherever the
+            // keyboard actually is (0 on Home/dismiss/
+            // timeout) -- never snap, in either direction.
+            imeAnimatedPx = fromPx;
+            animateDisplayedImeTo(imeBottomPx);
         } else {
             imeAnimatedPx = imeBottomPx;
             applyPillTranslation();
@@ -1911,12 +2053,11 @@ public class MainActivity extends Activity {
                             ValueAnimator animation) {
                         imeAnimatedPx = ((Integer) animation
                                 .getAnimatedValue()).intValue();
+                        // effectiveImePx() caps this at the
+                        // held/final height, so even a
+                        // fallback animator racing the
+                        // system animation cannot overshoot.
                         applyPillTranslation();
-                        if (alphabetView != null) {
-                            alphabetView.imeBottomPx =
-                                    imeAnimatedPx;
-                            alphabetView.invalidate();
-                        }
                     }
                 });
         pillInsetAnimator.start();
@@ -1932,19 +2073,21 @@ public class MainActivity extends Activity {
      */
     private void onImeInsetChanged() {
         if (imeAnimationRunning) return;
-        if (pillHoldActive && imeBottomPx == 0
-                && !pillHoldSawImeOnReturn) {
-            // Parked, keyboard not back yet: stay parked.
-            return;
-        }
-        if (pillHoldActive && imeBottomPx > 0) {
-            // No inset animation ran (fallback path): glide
-            // from the parked height to the real inset.
-            animateDisplayedImeTo(imeBottomPx);
-            pillHoldActive = false;
-            pillHeldImePx = 0;
-            pillHoldSawImeOnReturn = false;
-            mainHandler.removeCallbacks(pillHoldSettle);
+        if (pillHoldActive) {
+            // Parked: NEVER unpark or animate on the
+            // final-inset dispatch. That dispatch can land
+            // before onPrepare, and v1.4.19 unparking here
+            // removed the parked clamp and raced the
+            // fallback animator against the system inset
+            // animation (overshoot). The animation's onEnd
+            // unparks; if no animation ever runs, this
+            // delayed check unparks with a glide instead.
+            if (imeBottomPx > 0) {
+                mainHandler.removeCallbacks(
+                        pillHoldFallbackCheck);
+                mainHandler.postDelayed(
+                        pillHoldFallbackCheck, 400L);
+            }
             return;
         }
         animateDisplayedImeTo(imeBottomPx);
@@ -2381,7 +2524,7 @@ public class MainActivity extends Activity {
         // root overlay above the pill, so scrub visuals are
         // never hidden behind it.
         alphabetView = new AlphabetIndexView(this);
-        alphabetView.imeBottomPx = imeAnimatedPx;
+        alphabetView.imeBottomPx = effectiveImePx();
         alphabetView.setVisibility(showAlphabet && !searchActive()
                 ? View.VISIBLE : View.GONE);
         FrameLayout.LayoutParams alphaParams = new FrameLayout.LayoutParams(
@@ -5034,7 +5177,7 @@ public class MainActivity extends Activity {
                     false, new View.OnClickListener() {
                         @Override
                         public void onClick(View v) {
-                            requestDefaultHome();
+                            openDefaultLauncherSettings();
                         }
                     });
             addToggleRow(body, showClock, "Clock", new ToggleAction() {
@@ -5309,7 +5452,7 @@ public class MainActivity extends Activity {
                     false, new View.OnClickListener() {
                         @Override
                         public void onClick(View v) {
-                            requestDefaultHome();
+                            openDefaultLauncherSettings();
                         }
                     });
             // No Private Space row here: it lives only as the
@@ -5364,7 +5507,7 @@ public class MainActivity extends Activity {
         } else if ("about".equals(pageId)) {
             LinearLayout body = settingsShell("About", 0f);
             settingsMessage(body,
-                    "TakeBack\nVersion 1.4.19\n\nA minimalist text-only "
+                    "TakeBack\nVersion 1.4.21\n\nA minimalist text-only "
                             + "launcher. Swipe left for all apps, swipe "
                             + "right to come home. Long-press the home "
                             + "screen for Settings.");
@@ -5453,45 +5596,56 @@ public class MainActivity extends Activity {
     /**
      * Default-launcher option (Settings > Launcher Preferences
      * and More, the home-screen link, Private Space guidance):
-     * show the Android dialogue for changing the default
-     * launcher, not a navigation into Settings (Zannan).
-     * That dialogue is the ROLE_HOME request intent.
+     * open Android's Settings for changing the launcher — the
+     * Home app list — directly, whether or not TakeBack is
+     * currently the default (Zannan, v1.4.21). No ROLE_HOME
+     * dialogue and no alert: the settings list is where he
+     * picks TakeBack or another launcher either way.
      *
-     * Not default yet: Android shows its system dialogue to
-     * grant the home role. Already default: AOSP
-     * RequestRoleActivity finishes instantly with RESULT_OK
-     * and no UI when the caller already holds the role
-     * ("Application is already a role holder"), and there is
-     * no public variant/extra that forces a picker for the
-     * holder — an app cannot ask Android to give its role to
-     * another launcher. Zannan: no alert for that case, and
-     * no navigation into Settings either; tapping while
-     * already default simply does nothing visible.
+     * Fallbacks only if that settings screen is missing on
+     * this device: Manage Default Apps, then main Settings,
+     * then a toast. The pending flag + was-default snapshot
+     * let the return path refresh labels and toast only if
+     * TakeBack actually became the default during the trip.
      */
-    private void requestDefaultHome() {
+    private void openDefaultLauncherSettings() {
         wasDefaultHomeBeforeCheck = isDefaultHome();
         defaultHomeCheckPending = true;
-        try {
-            if (Build.VERSION.SDK_INT >= 29) {
-                RoleManager rm = (RoleManager)
-                        getSystemService(Context.ROLE_SERVICE);
-                if (rm != null
-                        && rm.isRoleAvailable(RoleManager.ROLE_HOME)) {
-                    startActivityForResult(
-                            rm.createRequestRoleIntent(
-                                    RoleManager.ROLE_HOME),
-                            REQ_HOME_ROLE);
-                    return;
-                }
+        String[] actions = {
+                Settings.ACTION_HOME_SETTINGS,
+                Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS,
+                Settings.ACTION_SETTINGS
+        };
+        for (String action : actions) {
+            try {
+                startActivityForResult(new Intent(action),
+                        REQ_HOME_SETTINGS);
+                return;
+            } catch (Exception ignored) {
+                // Screen missing here; try the next fallback.
             }
-        } catch (Exception ignored) { }
-        // Pre-Android-10 / role unavailable: no system dialogue
-        // exists; no alert and no Settings navigation.
+        }
         defaultHomeCheckPending = false;
+        showToast("Couldn't open launcher settings");
+    }
+
+    /** Return from Android's Home app settings, by Back
+     *  (activity result) or by Home (onResume): refresh the
+     *  default-launcher labels once, toast only if TakeBack
+     *  became the default during the trip, and refresh
+     *  Private Space guidance if it is open. */
+    private void finishDefaultHomeCheck() {
+        if (!defaultHomeCheckPending) return;
+        defaultHomeCheckPending = false;
+        refreshDefaultHomeUi();
+        if (!wasDefaultHomeBeforeCheck && isDefaultHome()) {
+            showToast("TakeBack is now your default launcher");
+        }
+        if (privateOpen) refreshPrivateSpace();
     }
 
     /** Refresh default-launcher labels after returning from
-     *  Android's chooser/settings: home link visibility and,
+     *  Android's Home app settings: home link visibility and,
      *  if Settings is open, its current page (expanded section
      *  preserved) so "Set as Default Launcher" /
      *  "Default Launcher \u2022" matches reality. */
@@ -5706,7 +5860,7 @@ public class MainActivity extends Activity {
                             + "Space again.");
             privateRow(body, "Set as Default", new View.OnClickListener() {
                 @Override
-                public void onClick(View v) { requestDefaultHome(); }
+                public void onClick(View v) { openDefaultLauncherSettings(); }
             }, null);
         } else {
             privateMessage(body,
