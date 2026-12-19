@@ -5507,7 +5507,7 @@ public class MainActivity extends Activity {
         } else if ("about".equals(pageId)) {
             LinearLayout body = settingsShell("About", 0f);
             settingsMessage(body,
-                    "TakeBack\nVersion 1.4.21\n\nA minimalist text-only "
+                    "TakeBack\nVersion 1.4.22\n\nA minimalist text-only "
                             + "launcher. Swipe left for all apps, swipe "
                             + "right to come home. Long-press the home "
                             + "screen for Settings.");
